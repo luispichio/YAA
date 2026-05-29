@@ -1,0 +1,22 @@
+[build-system]
+requires = ["setuptools>=69"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "yaa"
+version = "0.1.0"
+description = "Yet Another Assistant: POC de asistente de conversacion para Linux."
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = []
+
+[project.optional-dependencies]
+stt = [
+  "faster-whisper>=1.0.0",
+]
+
+[project.scripts]
+yaa = "yaa.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]

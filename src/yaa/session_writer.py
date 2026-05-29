@@ -1,0 +1,91 @@
+from __future__ import annotations
+
+from pathlib import Path
+
+from yaa.domain import Session
+
+
+class MarkdownSessionWriter:
+    def __init__(self, sessions_dir: Path) -> None:
+        self.sessions_dir = sessions_dir
+
+    def write(self, session: Session) -> Path:
+        self.sessions_dir.mkdir(parents=True, exist_ok=True)
+        path = self.sessions_dir / f"{session.id}.md"
+        path.write_text(self._render(session), encoding="utf-8")
+        return path
+
+    def _render(self, session: Session) -> str:
+        lines: list[str] = [
+            f"# Session {session.id}",
+            "",
+            "## Metadata",
+            "",
+            f"- Created at: {session.created_at.isoformat(timespec='seconds')}",
+            f"- Target language: {session.target_language}",
+            f"- STT: {session.stt_backend}",
+            f"- AI backend: {session.ai_backend}",
+            "",
+            "## Sources",
+            "",
+        ]
+
+        if session.sources:
+            for source in session.sources:
+                description = f" - {source.description}" if source.description else ""
+                lines.append(f"- {source.name} ({source.kind}){description}")
+        else:
+            lines.append("- Not declared")
+
+        lines.extend(["", "## Transcript", ""])
+        if session.transcript:
+            for segment in session.transcript:
+                timestamp = f"{_format_time(segment.start_seconds)}-{_format_time(segment.end_seconds)}"
+                language = f" lang={segment.language}" if segment.language else ""
+                lines.append(f"- `{timestamp}` **{segment.source}**{language}: {segment.text}")
+        else:
+            lines.append("_No transcribed segments._")
+
+        lines.extend(
+            [
+                "",
+                "## Translations / Interpretations",
+                "",
+                "_Pending for MVP 2._",
+                "",
+                "## Summaries",
+                "",
+                "_Pending for MVP 3._",
+                "",
+                "## Key Points",
+                "",
+                "_Pending for MVP 3._",
+                "",
+                "## Open Questions",
+                "",
+                "_Pending for MVP 3._",
+                "",
+                "## Potential Errors / Clarifications",
+                "",
+                "_Pending for MVP 3._",
+                "",
+                "## Private Assistant Feedback",
+                "",
+                "_Pending._",
+                "",
+                "## Web Context",
+                "",
+                "_Pending for MVP 5._",
+                "",
+            ]
+        )
+        return "\n".join(lines)
+
+
+def _format_time(seconds: float) -> str:
+    total = max(0, int(seconds))
+    minutes, secs = divmod(total, 60)
+    hours, minutes = divmod(minutes, 60)
+    if hours:
+        return f"{hours:02d}:{minutes:02d}:{secs:02d}"
+    return f"{minutes:02d}:{secs:02d}"

@@ -1,0 +1,369 @@
+from __future__ import annotations
+
+import argparse
+import queue
+import threading
+from concurrent.futures import Future, ThreadPoolExecutor, wait, FIRST_COMPLETED
+from dataclasses import dataclass
+from datetime import datetime
+from pathlib import Path
+
+from yaa.audio_capture import (
+    CapturedChunk,
+    PipeWireRecorder,
+    describe_phase_1_capture_limit,
+    list_pactl_sources,
+)
+from yaa.config import AppConfig
+from yaa.domain import AudioSource, Session, TranscriptSegment
+from yaa.session_writer import MarkdownSessionWriter
+from yaa.stt import build_stt_provider
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(prog="yaa")
+    subparsers = parser.add_subparsers(dest="command", required=True)
+
+    transcribe = subparsers.add_parser("transcribe", help="Transcribe an audio file to Markdown")
+    transcribe.add_argument("audio", type=Path, help="Audio file to transcribe")
+    transcribe.add_argument("--source", default="system", help="Source label: mic, system, or any custom value")
+    transcribe.add_argument("--session-id", help="Session ID. Default: local timestamp")
+    transcribe.add_argument("--stt-backend", help="STT backend. Default: YAA_STT_BACKEND or faster-whisper")
+    transcribe.add_argument("--stt-model", help="STT model. Default: YAA_STT_MODEL or small")
+    transcribe.add_argument("--stt-device", help="STT device. Default: YAA_STT_DEVICE or auto")
+    transcribe.add_argument("--stt-compute-type", help="STT compute type. Default: YAA_STT_COMPUTE_TYPE or auto")
+    transcribe.add_argument("--target-language", help="Target language. Default: YAA_TARGET_LANGUAGE")
+    transcribe.add_argument("--sessions-dir", type=Path, help="Markdown sessions directory")
+
+    subparsers.add_parser("capture-info", help="Show current capture capabilities")
+    subparsers.add_parser("sources", help="List PipeWire/PulseAudio sources using pactl")
+
+    record = subparsers.add_parser("record", help="Record one pactl source to an audio file")
+    record.add_argument("--source", required=True, help="PulseAudio-compatible source name from 'yaa sources'")
+    record.add_argument("--output", type=Path, required=True, help="Output audio file")
+    record.add_argument("--duration", type=float, default=10, help="Recording duration in seconds")
+    record.add_argument("--label", default="source", help="Human-readable source label")
+    record.add_argument("--audio-format", choices=("mp3", "wav"), default="mp3", help="Stored audio format")
+
+    listen = subparsers.add_parser("listen", help="Capture and transcribe multiple sources in near real time")
+    listen.add_argument(
+        "--source",
+        action="append",
+        required=True,
+        help="Source mapping as label=pactl_source. Repeat for multiple sources.",
+    )
+    listen.add_argument("--chunk-seconds", type=float, default=10, help="Chunk size in seconds")
+    listen.add_argument("--max-chunks", type=int, help="Maximum chunks per source. Omit to run until Ctrl+C")
+    listen.add_argument("--session-id", help="Session ID. Default: local timestamp")
+    listen.add_argument("--recordings-dir", type=Path, default=Path("recordings"), help="Recorded chunks directory")
+    listen.add_argument("--audio-format", choices=("mp3", "wav"), default="mp3", help="Stored chunk audio format")
+    listen.add_argument("--sessions-dir", type=Path, help="Markdown sessions directory")
+    listen.add_argument("--stt-backend", help="STT backend. Default: YAA_STT_BACKEND or faster-whisper")
+    listen.add_argument("--stt-model", help="STT model. Default: YAA_STT_MODEL or small")
+    listen.add_argument("--stt-device", help="STT device. Default: YAA_STT_DEVICE or auto")
+    listen.add_argument("--stt-compute-type", help="STT compute type. Default: YAA_STT_COMPUTE_TYPE or auto")
+    listen.add_argument("--stt-workers", type=int, help="Concurrent STT workers. Default: YAA_STT_WORKERS or 1")
+    listen.add_argument("--target-language", help="Target language. Default: YAA_TARGET_LANGUAGE")
+
+    args = parser.parse_args()
+    if args.command == "capture-info":
+        print(describe_phase_1_capture_limit())
+        return
+    if args.command == "sources":
+        _run_sources()
+        return
+    if args.command == "record":
+        _run_record(args)
+        return
+
+    if args.command == "transcribe":
+        _run_transcribe(args)
+        return
+    if args.command == "listen":
+        _run_listen(args)
+        return
+
+
+def _run_transcribe(args: argparse.Namespace) -> None:
+    config = AppConfig.from_env()
+    stt_backend = args.stt_backend or config.stt_backend
+    stt_model = args.stt_model or config.stt_model
+    stt_device = args.stt_device or config.stt_device
+    stt_compute_type = args.stt_compute_type or config.stt_compute_type
+    target_language = args.target_language or config.target_language
+    sessions_dir = args.sessions_dir or config.sessions_dir
+
+    audio_path = args.audio.expanduser().resolve()
+    if not audio_path.exists():
+        raise SystemExit(f"Audio file does not exist: {audio_path}")
+
+    session_id = args.session_id or datetime.now().strftime("%Y%m%d-%H%M%S")
+    provider = build_stt_provider(stt_backend, stt_model, stt_device, stt_compute_type)
+    transcript = provider.transcribe_file(audio_path, source=args.source)
+
+    session = Session(
+        id=session_id,
+        created_at=datetime.now(),
+        target_language=target_language,
+        stt_backend=_format_stt_backend(stt_backend, stt_model, stt_device, stt_compute_type),
+        ai_backend=config.ai_backend,
+        sources=[AudioSource(name=args.source, kind=args.source, description="Source declared by CLI")],
+        transcript=transcript,
+        audio_files=[audio_path],
+    )
+
+    output_path = MarkdownSessionWriter(sessions_dir).write(session)
+    print(f"Session written to {output_path}")
+
+
+def _run_sources() -> None:
+    sources = list_pactl_sources()
+    if not sources:
+        print("No sources found.")
+        return
+    for source in sources:
+        state = f" state={source.state}" if source.state else ""
+        print(f"{source.id}\t{source.name}\t{source.sample_spec}{state}")
+
+
+def _run_record(args: argparse.Namespace) -> None:
+    output = args.output.expanduser().resolve().with_suffix(f".{args.audio_format}")
+    recorder = PipeWireRecorder(output.parent, audio_format=args.audio_format)
+    chunk = recorder.record_chunk(
+        label=args.label,
+        source=args.source,
+        chunk_index=1,
+        duration_seconds=args.duration,
+        session_id=output.stem,
+    )
+    if chunk.path != output:
+        chunk.path.replace(output)
+    print(f"Recording written to {output}")
+
+
+def _run_listen(args: argparse.Namespace) -> None:
+    config = AppConfig.from_env()
+    mappings = _parse_source_mappings(args.source)
+    stt_backend = args.stt_backend or config.stt_backend
+    stt_model = args.stt_model or config.stt_model
+    stt_device = args.stt_device or config.stt_device
+    stt_compute_type = args.stt_compute_type or config.stt_compute_type
+    stt_workers = args.stt_workers or config.stt_workers
+    if stt_workers < 1:
+        raise SystemExit("--stt-workers must be >= 1")
+    target_language = args.target_language or config.target_language
+    sessions_dir = args.sessions_dir or config.sessions_dir
+    session_id = args.session_id or datetime.now().strftime("%Y%m%d-%H%M%S")
+    recordings_dir = args.recordings_dir / session_id
+    session_started_at = datetime.now()
+
+    writer = MarkdownSessionWriter(sessions_dir)
+    session = Session(
+        id=session_id,
+        created_at=session_started_at,
+        target_language=target_language,
+        stt_backend=_format_stt_backend(stt_backend, stt_model, stt_device, stt_compute_type),
+        ai_backend=config.ai_backend,
+        sources=[
+            AudioSource(name=label, kind=label, description=source)
+            for label, source in mappings.items()
+        ],
+    )
+    output_path = writer.write(session)
+    print(f"Session started: {output_path}")
+    print("Press Ctrl+C to stop.")
+
+    stop_event = threading.Event()
+    chunk_queue: queue.Queue[CapturedChunk | Exception] = queue.Queue()
+    pending_transcriptions: set[Future[TranscriptionResult]] = set()
+
+    with ThreadPoolExecutor(max_workers=len(mappings)) as capture_executor, ThreadPoolExecutor(
+        max_workers=stt_workers
+    ) as stt_executor:
+        for label, source in mappings.items():
+            capture_executor.submit(
+                _capture_worker,
+                label,
+                source,
+                session_id,
+                recordings_dir,
+                args.chunk_seconds,
+                args.max_chunks,
+                args.audio_format,
+                stop_event,
+                chunk_queue,
+            )
+        try:
+            active_workers = len(mappings)
+            while active_workers or pending_transcriptions:
+                try:
+                    item = chunk_queue.get(timeout=0.2)
+                except queue.Empty:
+                    item = None
+
+                if item is _WORKER_DONE:
+                    active_workers -= 1
+                elif isinstance(item, Exception):
+                    stop_event.set()
+                    raise item
+                elif isinstance(item, CapturedChunk):
+                    session.audio_files.append(item.path)
+                    future = stt_executor.submit(
+                        _transcribe_chunk,
+                        item,
+                        stt_backend,
+                        stt_model,
+                        stt_device,
+                        stt_compute_type,
+                    )
+                    pending_transcriptions.add(future)
+                    print(f"Queued {item.path.name} for transcription (pending={len(pending_transcriptions)})")
+
+                _drain_completed_transcriptions(
+                    pending_transcriptions,
+                    session,
+                    session_started_at,
+                    writer,
+                )
+        except KeyboardInterrupt:
+            print("Stopping capture...")
+            stop_event.set()
+            _drain_remaining_transcriptions(pending_transcriptions, session, session_started_at, writer)
+
+
+_WORKER_DONE = object()
+_STT_WORKER_LOCAL = threading.local()
+
+
+@dataclass(frozen=True)
+class TranscriptionResult:
+    chunk: CapturedChunk
+    segments: list[TranscriptSegment]
+
+
+def _capture_worker(
+    label: str,
+    source: str,
+    session_id: str,
+    recordings_dir: Path,
+    chunk_seconds: float,
+    max_chunks: int | None,
+    audio_format: str,
+    stop_event: threading.Event,
+    output: queue.Queue[CapturedChunk | Exception | object],
+) -> None:
+    try:
+        recorder = PipeWireRecorder(recordings_dir, audio_format=audio_format)
+        chunk_index = 1
+        while not stop_event.is_set() and (max_chunks is None or chunk_index <= max_chunks):
+            chunk = recorder.record_chunk(
+                label=label,
+                source=source,
+                chunk_index=chunk_index,
+                duration_seconds=chunk_seconds,
+                session_id=session_id,
+            )
+            output.put(chunk)
+            chunk_index += 1
+    except Exception as exc:
+        output.put(exc)
+    finally:
+        output.put(_WORKER_DONE)
+
+
+def _transcribe_chunk(
+    chunk: CapturedChunk,
+    stt_backend: str,
+    stt_model: str,
+    stt_device: str,
+    stt_compute_type: str,
+) -> TranscriptionResult:
+    provider_key = (stt_backend, stt_model, stt_device, stt_compute_type)
+    if getattr(_STT_WORKER_LOCAL, "provider_key", None) != provider_key:
+        _STT_WORKER_LOCAL.provider_key = provider_key
+        _STT_WORKER_LOCAL.provider = build_stt_provider(stt_backend, stt_model, stt_device, stt_compute_type)
+    provider = _STT_WORKER_LOCAL.provider
+    return TranscriptionResult(chunk=chunk, segments=provider.transcribe_file(chunk.path, source=chunk.label))
+
+
+def _drain_completed_transcriptions(
+    pending: set[Future[TranscriptionResult]],
+    session: Session,
+    session_started_at: datetime,
+    writer: MarkdownSessionWriter,
+) -> None:
+    done = {future for future in pending if future.done()}
+    for future in done:
+        pending.remove(future)
+        _apply_transcription_result(future.result(), session, session_started_at, writer, len(pending))
+
+
+def _drain_remaining_transcriptions(
+    pending: set[Future[TranscriptionResult]],
+    session: Session,
+    session_started_at: datetime,
+    writer: MarkdownSessionWriter,
+) -> None:
+    while pending:
+        done, pending_waiting = wait(pending, return_when=FIRST_COMPLETED)
+        pending.clear()
+        pending.update(pending_waiting)
+        for future in done:
+            _apply_transcription_result(future.result(), session, session_started_at, writer, len(pending))
+
+
+def _apply_transcription_result(
+    result: TranscriptionResult,
+    session: Session,
+    session_started_at: datetime,
+    writer: MarkdownSessionWriter,
+    pending_count: int,
+) -> None:
+    session.transcript.extend(_offset_segments(result.segments, result.chunk, session_started_at))
+    session.transcript.sort(key=lambda segment: (segment.start_seconds, segment.source))
+    output_path = writer.write(session)
+    print(f"Transcribed {result.chunk.path.name} -> {output_path} (pending={pending_count})")
+
+
+def _parse_source_mappings(values: list[str]) -> dict[str, str]:
+    mappings: dict[str, str] = {}
+    for value in values:
+        if "=" not in value:
+            raise SystemExit(f"Invalid source mapping '{value}'. Expected label=pactl_source.")
+        label, source = value.split("=", 1)
+        label = label.strip()
+        source = source.strip()
+        if not label or not source:
+            raise SystemExit(f"Invalid source mapping '{value}'. Expected label=pactl_source.")
+        if label in mappings:
+            raise SystemExit(f"Duplicate source label: {label}")
+        mappings[label] = source
+    return mappings
+
+
+def _offset_segments(
+    segments: list[TranscriptSegment],
+    chunk: CapturedChunk,
+    session_started_at: datetime,
+) -> list[TranscriptSegment]:
+    offset = (chunk.started_at - session_started_at).total_seconds()
+    return [
+        TranscriptSegment(
+            start_seconds=segment.start_seconds + offset,
+            end_seconds=segment.end_seconds + offset,
+            text=segment.text,
+            source=segment.source,
+            language=segment.language,
+        )
+        for segment in segments
+    ]
+
+
+def _format_stt_backend(provider_name: str, model: str, device: str, compute_type: str) -> str:
+    if provider_name == "noop":
+        return provider_name
+    return f"{provider_name}:{model} device={device} compute={compute_type}"
+
+
+if __name__ == "__main__":
+    main()
