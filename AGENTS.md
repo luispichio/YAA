@@ -228,6 +228,8 @@ Con `--live-analysis`, `yaa listen` manda la transcripcion acumulada a un worker
 
 Los chunks se comprimen a MP3 por defecto mediante `ffmpeg` despues de grabar un WAV temporal. Usar `--audio-format wav` solo para debugging cuando sea necesario conservar WAV.
 
+Los chunks se guardan siempre, incluso cuando son silenciosos, para conservar historia y permitir reprocesamiento. El filtro de silencio solo evita enviar chunks silenciosos a STT. `--max-silent-chunks` puede cortar la sesion cuando todas las fuentes acumulan varios chunks silenciosos consecutivos.
+
 ## Fuera De Alcance Del MVP Inicial
 
 - Overlay grafico.

@@ -59,6 +59,9 @@ def main() -> None:
     listen.add_argument("--session-id", help="Session ID. Default: local timestamp")
     listen.add_argument("--recordings-dir", type=Path, default=Path("recordings"), help="Recorded chunks directory")
     listen.add_argument("--audio-format", choices=("mp3", "wav"), default="mp3", help="Stored chunk audio format")
+    listen.add_argument("--silence-mean-threshold-db", type=float, default=-50.0, help="Mean volume threshold below which chunks are considered silent")
+    listen.add_argument("--silence-peak-threshold-db", type=float, default=-35.0, help="Peak volume threshold below which chunks are considered silent")
+    listen.add_argument("--max-silent-chunks", type=int, default=0, help="Stop after all sources have this many consecutive silent chunks. 0 disables auto-stop")
     listen.add_argument("--sessions-dir", type=Path, help="Markdown sessions directory")
     listen.add_argument("--stt-backend", help="STT backend. Default: YAA_STT_BACKEND or faster-whisper")
     listen.add_argument("--stt-model", help="STT model. Default: YAA_STT_MODEL or small")
@@ -167,6 +170,8 @@ def _run_listen(args: argparse.Namespace) -> None:
     stt_workers = args.stt_workers or config.stt_workers
     if stt_workers < 1:
         raise SystemExit("--stt-workers must be >= 1")
+    if args.max_silent_chunks < 0:
+        raise SystemExit("--max-silent-chunks must be >= 0")
     ai_backend = args.ai_backend or config.ai_backend
     ollama_url = args.ollama_url or config.ollama_url
     ollama_model = args.ollama_model or config.ollama_model
@@ -212,6 +217,7 @@ def _run_listen(args: argparse.Namespace) -> None:
     pending_analysis: Future[AnalysisResult] | None = None
     analyzed_segment_count = 0
     last_analysis_started_at = 0.0
+    silent_counts = {label: 0 for label in mappings}
 
     with ThreadPoolExecutor(max_workers=len(mappings)) as capture_executor, ThreadPoolExecutor(
         max_workers=stt_workers
@@ -226,6 +232,8 @@ def _run_listen(args: argparse.Namespace) -> None:
                 args.chunk_seconds,
                 args.max_chunks,
                 args.audio_format,
+                args.silence_mean_threshold_db,
+                args.silence_peak_threshold_db,
                 stop_event,
                 chunk_queue,
             )
@@ -244,16 +252,31 @@ def _run_listen(args: argparse.Namespace) -> None:
                     raise item
                 elif isinstance(item, CapturedChunk):
                     session.audio_files.append(item.path)
-                    future = stt_executor.submit(
-                        _transcribe_chunk,
-                        item,
-                        stt_backend,
-                        stt_model,
-                        stt_device,
-                        stt_compute_type,
-                    )
-                    pending_transcriptions.add(future)
-                    print(f"Queued {item.path.name} for transcription (pending={len(pending_transcriptions)})")
+                    if item.has_audio:
+                        silent_counts[item.label] = 0
+                        future = stt_executor.submit(
+                            _transcribe_chunk,
+                            item,
+                            stt_backend,
+                            stt_model,
+                            stt_device,
+                            stt_compute_type,
+                        )
+                        pending_transcriptions.add(future)
+                        print(
+                            f"Queued {item.path.name} for transcription "
+                            f"({_format_volume(item)}, pending={len(pending_transcriptions)})"
+                        )
+                    else:
+                        silent_counts[item.label] += 1
+                        print(
+                            f"Skipped silent chunk {item.path.name} "
+                            f"({_format_volume(item)}, silent={silent_counts[item.label]})"
+                        )
+                        if _should_stop_for_silence(silent_counts, args.max_silent_chunks):
+                            if not stop_event.is_set():
+                                print(f"Stopping after {args.max_silent_chunks} consecutive silent chunks on all sources")
+                                stop_event.set()
 
                 _drain_completed_transcriptions(
                     pending_transcriptions,
@@ -306,6 +329,8 @@ def _capture_worker(
     chunk_seconds: float,
     max_chunks: int | None,
     audio_format: str,
+    silence_mean_threshold_db: float,
+    silence_peak_threshold_db: float,
     stop_event: threading.Event,
     output: queue.Queue[CapturedChunk | Exception | object],
 ) -> None:
@@ -319,6 +344,8 @@ def _capture_worker(
                 chunk_index=chunk_index,
                 duration_seconds=chunk_seconds,
                 session_id=session_id,
+                silence_mean_threshold_db=silence_mean_threshold_db,
+                silence_peak_threshold_db=silence_peak_threshold_db,
             )
             output.put(chunk)
             chunk_index += 1
@@ -510,6 +537,24 @@ def _format_ai_backend(provider_name: str, ollama_model: str) -> str:
     if provider_name == "ollama":
         return f"ollama:{ollama_model}"
     return provider_name
+
+
+def _format_volume(chunk: CapturedChunk) -> str:
+    mean = _format_db(chunk.mean_volume_db)
+    peak = _format_db(chunk.max_volume_db)
+    return f"mean={mean} peak={peak}"
+
+
+def _format_db(value: float | None) -> str:
+    if value is None:
+        return "unknown"
+    return f"{value:.1f}dB"
+
+
+def _should_stop_for_silence(silent_counts: dict[str, int], max_silent_chunks: int) -> bool:
+    if max_silent_chunks <= 0:
+        return False
+    return all(count >= max_silent_chunks for count in silent_counts.values())
 
 
 if __name__ == "__main__":

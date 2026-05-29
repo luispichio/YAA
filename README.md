@@ -346,6 +346,28 @@ yaa listen \
   --audio-format wav
 ```
 
+YAA mide el volumen de cada chunk antes de enviarlo a STT. Los archivos se conservan siempre, incluso si son silenciosos, pero los chunks silenciosos no se transcriben.
+
+```bash
+yaa listen \
+  --source mic=alsa_input.pci-0000_00_1f.3.analog-stereo \
+  --chunk-seconds 10 \
+  --silence-mean-threshold-db -50 \
+  --silence-peak-threshold-db -35
+```
+
+Para detener automaticamente cuando todas las fuentes llevan varios chunks silenciosos consecutivos:
+
+```bash
+yaa listen \
+  --source mic=alsa_input.pci-0000_00_1f.3.analog-stereo \
+  --source system=alsa_output.pci-0000_00_1f.3.analog-stereo.monitor \
+  --chunk-seconds 10 \
+  --max-silent-chunks 6
+```
+
+`--max-silent-chunks 0` desactiva el corte automatico. Si no se puede medir volumen, el chunk se trata como audio para evitar perder transcripciones.
+
 Para validar sin instalar `faster-whisper`:
 
 ```bash
