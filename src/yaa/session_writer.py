@@ -51,27 +51,38 @@ class MarkdownSessionWriter:
                 "",
                 "## Translations / Interpretations",
                 "",
-                "_Pending for MVP 2._",
+                _section_text(session.analysis.interpretation, "_No interpretation yet._"),
                 "",
                 "## Summaries",
                 "",
-                "_Pending for MVP 3._",
+                _analysis_timestamp(session),
+                _section_text(session.analysis.summary, "_No summary yet._"),
                 "",
                 "## Key Points",
                 "",
-                "_Pending for MVP 3._",
+                _section_text(session.analysis.key_points, "_No key points yet._"),
+                "",
+                "## Action Items",
+                "",
+                _section_text(session.analysis.action_items, "_No action items yet._"),
                 "",
                 "## Open Questions",
                 "",
-                "_Pending for MVP 3._",
+                _section_text(session.analysis.open_questions, "_No open questions yet._"),
                 "",
                 "## Potential Errors / Clarifications",
                 "",
-                "_Pending for MVP 3._",
+                "### Potential Errors",
+                "",
+                _section_text(session.analysis.potential_errors, "_No potential errors detected yet._"),
+                "",
+                "### Clarifications",
+                "",
+                _section_text(session.analysis.clarifications, "_No clarifications yet._"),
                 "",
                 "## Private Assistant Feedback",
                 "",
-                "_Pending._",
+                _section_text(session.analysis.private_feedback, "_No private feedback yet._"),
                 "",
                 "## Web Context",
                 "",
@@ -89,3 +100,13 @@ def _format_time(seconds: float) -> str:
     if hours:
         return f"{hours:02d}:{minutes:02d}:{secs:02d}"
     return f"{minutes:02d}:{secs:02d}"
+
+
+def _section_text(value: str, fallback: str) -> str:
+    return value.strip() or fallback
+
+
+def _analysis_timestamp(session: Session) -> str:
+    if not session.analysis.updated_at:
+        return "_No live analysis yet._"
+    return f"_Last updated: {session.analysis.updated_at.isoformat(timespec='seconds')}_\n"

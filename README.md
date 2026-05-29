@@ -297,6 +297,43 @@ yaa listen \
   --stt-workers 2
 ```
 
+### Analisis vivo con Ollama
+
+`listen` puede analizar la transcripcion en vivo con Ollama sin bloquear captura ni STT. El analisis se ejecuta en un worker separado, con un solo pedido pendiente a la vez, y actualiza las secciones IA del Markdown.
+
+```bash
+yaa listen \
+  --source mic=alsa_input.usb-Logitech_G_series_G435_Wireless_Gaming_Headset_202105190004-00.mono-fallback \
+  --source system=alsa_output.usb-Logitech_G_series_G435_Wireless_Gaming_Headset_202105190004-00.analog-stereo.monitor \
+  --chunk-seconds 10 \
+  --stt-workers 2 \
+  --live-analysis \
+  --ollama-model gemma4:latest
+```
+
+Opciones utiles:
+
+```bash
+YAA_AI_BACKEND=ollama
+YAA_OLLAMA_URL=http://localhost:11434
+YAA_OLLAMA_MODEL=gemma4:latest
+YAA_LLM_INTERVAL_SECONDS=30
+YAA_LLM_MIN_NEW_SEGMENTS=3
+```
+
+Para smoke tests sin usar Ollama:
+
+```bash
+yaa listen \
+  --source system=alsa_output.pci-0000_00_1f.3.analog-stereo.monitor \
+  --max-chunks 1 \
+  --stt-backend noop \
+  --ai-backend noop \
+  --live-analysis \
+  --analysis-min-new-segments 1 \
+  --analysis-interval-seconds 0
+```
+
 Si el procesamiento se atrasa y sobra CPU, probar `--stt-workers 2` o `YAA_STT_WORKERS=2`. Para modelos mas pesados como `medium`, empezar con 2 workers; para `large-v3`, usar 1 o 2 segun memoria disponible.
 
 Los chunks se guardan como MP3 por defecto en `recordings/<session-id>/`. Para guardar WAV:

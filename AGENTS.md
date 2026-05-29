@@ -36,6 +36,8 @@ El diseno debe contemplar dos tipos de fuente:
 - STT compute type: `auto` por defecto, configurable via `YAA_STT_COMPUTE_TYPE`.
 - STT workers: `1` por defecto, configurable via `YAA_STT_WORKERS` o `--stt-workers`.
 - Backend IA local: Ollama.
+- Modelo Ollama inicial: `gemma4:latest`, configurable via `YAA_OLLAMA_MODEL` o `--ollama-model`.
+- Analisis IA vivo: opt-in via `--live-analysis`, con intervalo configurable via `YAA_LLM_INTERVAL_SECONDS`.
 - Backend externo: configurable, no obligatorio.
 - Salida inicial: terminal y Markdown.
 - Latencia: no critica para la primera POC.
@@ -221,6 +223,8 @@ yaa listen --source mic=MIC_SOURCE --source system=SYSTEM_MONITOR --chunk-second
 Para sources de sistema con sufijo `.monitor`, YAA debe pasar el nombre completo de `pactl` a `parec`. No usar `pw-record --target` para esta ruta, porque puede resolver el target como sink y terminar conectado al microfono por defecto.
 
 `yaa listen` captura multiples fuentes en paralelo por chunks, transcribe cada chunk al terminar y reescribe el Markdown de sesion incrementalmente. No es streaming token-a-token; la latencia esperada es `chunk-seconds + tiempo STT`.
+
+Con `--live-analysis`, `yaa listen` manda la transcripcion acumulada a un worker IA separado. Solo debe haber un analisis pendiente a la vez, y la escritura Markdown sigue centralizada. El backend default es Ollama (`YAA_AI_BACKEND=ollama`) y el modelo inicial es `gemma4:latest`.
 
 Los chunks se comprimen a MP3 por defecto mediante `ffmpeg` despues de grabar un WAV temporal. Usar `--audio-format wav` solo para debugging cuando sea necesario conservar WAV.
 

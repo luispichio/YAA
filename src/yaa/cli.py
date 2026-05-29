@@ -3,6 +3,7 @@ from __future__ import annotations
 import argparse
 import queue
 import threading
+import time
 from concurrent.futures import Future, ThreadPoolExecutor, wait, FIRST_COMPLETED
 from dataclasses import dataclass
 from datetime import datetime
@@ -15,7 +16,8 @@ from yaa.audio_capture import (
     list_pactl_sources,
 )
 from yaa.config import AppConfig
-from yaa.domain import AudioSource, Session, TranscriptSegment
+from yaa.domain import AudioSource, Session, SessionAnalysis, TranscriptSegment
+from yaa.llm import build_llm_provider
 from yaa.session_writer import MarkdownSessionWriter
 from yaa.stt import build_stt_provider
 
@@ -64,6 +66,20 @@ def main() -> None:
     listen.add_argument("--stt-compute-type", help="STT compute type. Default: YAA_STT_COMPUTE_TYPE or auto")
     listen.add_argument("--stt-workers", type=int, help="Concurrent STT workers. Default: YAA_STT_WORKERS or 1")
     listen.add_argument("--target-language", help="Target language. Default: YAA_TARGET_LANGUAGE")
+    listen.add_argument("--live-analysis", action="store_true", help="Analyze the live transcript with the configured AI backend")
+    listen.add_argument("--ai-backend", help="AI backend. Default: YAA_AI_BACKEND or ollama")
+    listen.add_argument("--ollama-url", help="Ollama base URL. Default: YAA_OLLAMA_URL or http://localhost:11434")
+    listen.add_argument("--ollama-model", help="Ollama model. Default: YAA_OLLAMA_MODEL or gemma4:latest")
+    listen.add_argument(
+        "--analysis-interval-seconds",
+        type=float,
+        help="Minimum seconds between live analyses. Default: YAA_LLM_INTERVAL_SECONDS or 30",
+    )
+    listen.add_argument(
+        "--analysis-min-new-segments",
+        type=int,
+        help="Minimum new transcript segments before live analysis. Default: YAA_LLM_MIN_NEW_SEGMENTS or 3",
+    )
 
     args = parser.parse_args()
     if args.command == "capture-info":
@@ -151,6 +167,23 @@ def _run_listen(args: argparse.Namespace) -> None:
     stt_workers = args.stt_workers or config.stt_workers
     if stt_workers < 1:
         raise SystemExit("--stt-workers must be >= 1")
+    ai_backend = args.ai_backend or config.ai_backend
+    ollama_url = args.ollama_url or config.ollama_url
+    ollama_model = args.ollama_model or config.ollama_model
+    analysis_interval_seconds = (
+        args.analysis_interval_seconds
+        if args.analysis_interval_seconds is not None
+        else config.llm_interval_seconds
+    )
+    analysis_min_new_segments = (
+        args.analysis_min_new_segments
+        if args.analysis_min_new_segments is not None
+        else config.llm_min_new_segments
+    )
+    if analysis_interval_seconds < 0:
+        raise SystemExit("--analysis-interval-seconds must be >= 0")
+    if analysis_min_new_segments < 1:
+        raise SystemExit("--analysis-min-new-segments must be >= 1")
     target_language = args.target_language or config.target_language
     sessions_dir = args.sessions_dir or config.sessions_dir
     session_id = args.session_id or datetime.now().strftime("%Y%m%d-%H%M%S")
@@ -163,7 +196,7 @@ def _run_listen(args: argparse.Namespace) -> None:
         created_at=session_started_at,
         target_language=target_language,
         stt_backend=_format_stt_backend(stt_backend, stt_model, stt_device, stt_compute_type),
-        ai_backend=config.ai_backend,
+        ai_backend=_format_ai_backend(ai_backend, ollama_model),
         sources=[
             AudioSource(name=label, kind=label, description=source)
             for label, source in mappings.items()
@@ -174,12 +207,15 @@ def _run_listen(args: argparse.Namespace) -> None:
     print("Press Ctrl+C to stop.")
 
     stop_event = threading.Event()
-    chunk_queue: queue.Queue[CapturedChunk | Exception] = queue.Queue()
+    chunk_queue: queue.Queue[CapturedChunk | Exception | object] = queue.Queue()
     pending_transcriptions: set[Future[TranscriptionResult]] = set()
+    pending_analysis: Future[AnalysisResult] | None = None
+    analyzed_segment_count = 0
+    last_analysis_started_at = 0.0
 
     with ThreadPoolExecutor(max_workers=len(mappings)) as capture_executor, ThreadPoolExecutor(
         max_workers=stt_workers
-    ) as stt_executor:
+    ) as stt_executor, ThreadPoolExecutor(max_workers=1) as analysis_executor:
         for label, source in mappings.items():
             capture_executor.submit(
                 _capture_worker,
@@ -195,7 +231,7 @@ def _run_listen(args: argparse.Namespace) -> None:
             )
         try:
             active_workers = len(mappings)
-            while active_workers or pending_transcriptions:
+            while active_workers or pending_transcriptions or pending_analysis:
                 try:
                     item = chunk_queue.get(timeout=0.2)
                 except queue.Empty:
@@ -225,10 +261,25 @@ def _run_listen(args: argparse.Namespace) -> None:
                     session_started_at,
                     writer,
                 )
+                pending_analysis = _drain_completed_analysis(pending_analysis, session, writer)
+                if args.live_analysis:
+                    pending_analysis, analyzed_segment_count, last_analysis_started_at = _maybe_queue_live_analysis(
+                        pending_analysis,
+                        analysis_executor,
+                        session,
+                        ai_backend,
+                        ollama_url,
+                        ollama_model,
+                        analysis_interval_seconds,
+                        analysis_min_new_segments,
+                        analyzed_segment_count,
+                        last_analysis_started_at,
+                    )
         except KeyboardInterrupt:
             print("Stopping capture...")
             stop_event.set()
             _drain_remaining_transcriptions(pending_transcriptions, session, session_started_at, writer)
+            _drain_remaining_analysis(pending_analysis, session, writer)
 
 
 _WORKER_DONE = object()
@@ -239,6 +290,12 @@ _STT_WORKER_LOCAL = threading.local()
 class TranscriptionResult:
     chunk: CapturedChunk
     segments: list[TranscriptSegment]
+
+
+@dataclass(frozen=True)
+class AnalysisResult:
+    analysis: SessionAnalysis
+    segment_count: int
 
 
 def _capture_worker(
@@ -312,6 +369,90 @@ def _drain_remaining_transcriptions(
             _apply_transcription_result(future.result(), session, session_started_at, writer, len(pending))
 
 
+def _maybe_queue_live_analysis(
+    pending: Future[AnalysisResult] | None,
+    executor: ThreadPoolExecutor,
+    session: Session,
+    ai_backend: str,
+    ollama_url: str,
+    ollama_model: str,
+    interval_seconds: float,
+    min_new_segments: int,
+    analyzed_segment_count: int,
+    last_started_at: float,
+) -> tuple[Future[AnalysisResult] | None, int, float]:
+    if pending is not None:
+        return pending, analyzed_segment_count, last_started_at
+    current_count = len(session.transcript)
+    if current_count - analyzed_segment_count < min_new_segments:
+        return pending, analyzed_segment_count, last_started_at
+    now = time.monotonic()
+    if last_started_at and now - last_started_at < interval_seconds:
+        return pending, analyzed_segment_count, last_started_at
+
+    transcript_snapshot = list(session.transcript)
+    previous_summary = session.analysis.summary
+    future = executor.submit(
+        _analyze_transcript,
+        transcript_snapshot,
+        session.target_language,
+        previous_summary,
+        ai_backend,
+        ollama_url,
+        ollama_model,
+    )
+    print(f"Queued live analysis for {current_count} transcript segments")
+    return future, current_count, now
+
+
+def _drain_completed_analysis(
+    pending: Future[AnalysisResult] | None,
+    session: Session,
+    writer: MarkdownSessionWriter,
+) -> Future[AnalysisResult] | None:
+    if pending is None or not pending.done():
+        return pending
+    try:
+        result = pending.result()
+    except Exception as exc:
+        print(f"Live analysis failed: {exc}")
+        return None
+    session.analysis = result.analysis
+    output_path = writer.write(session)
+    print(f"Updated live analysis for {result.segment_count} segments -> {output_path}")
+    return None
+
+
+def _drain_remaining_analysis(
+    pending: Future[AnalysisResult] | None,
+    session: Session,
+    writer: MarkdownSessionWriter,
+) -> None:
+    if pending is None:
+        return
+    try:
+        result = pending.result()
+    except Exception as exc:
+        print(f"Live analysis failed: {exc}")
+        return
+    session.analysis = result.analysis
+    output_path = writer.write(session)
+    print(f"Updated live analysis for {result.segment_count} segments -> {output_path}")
+
+
+def _analyze_transcript(
+    transcript: list[TranscriptSegment],
+    target_language: str,
+    previous_summary: str,
+    ai_backend: str,
+    ollama_url: str,
+    ollama_model: str,
+) -> AnalysisResult:
+    provider = build_llm_provider(ai_backend, ollama_url, ollama_model)
+    analysis = provider.analyze_transcript(transcript, target_language, previous_summary)
+    return AnalysisResult(analysis=analysis, segment_count=len(transcript))
+
+
 def _apply_transcription_result(
     result: TranscriptionResult,
     session: Session,
@@ -363,6 +504,12 @@ def _format_stt_backend(provider_name: str, model: str, device: str, compute_typ
     if provider_name == "noop":
         return provider_name
     return f"{provider_name}:{model} device={device} compute={compute_type}"
+
+
+def _format_ai_backend(provider_name: str, ollama_model: str) -> str:
+    if provider_name == "ollama":
+        return f"ollama:{ollama_model}"
+    return provider_name
 
 
 if __name__ == "__main__":

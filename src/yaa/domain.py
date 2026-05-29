@@ -22,6 +22,19 @@ class TranscriptSegment:
 
 
 @dataclass
+class SessionAnalysis:
+    interpretation: str = ""
+    summary: str = ""
+    key_points: str = ""
+    action_items: str = ""
+    open_questions: str = ""
+    potential_errors: str = ""
+    clarifications: str = ""
+    private_feedback: str = ""
+    updated_at: datetime | None = None
+
+
+@dataclass
 class Session:
     id: str
     created_at: datetime
@@ -31,3 +44,4 @@ class Session:
     sources: list[AudioSource] = field(default_factory=list)
     transcript: list[TranscriptSegment] = field(default_factory=list)
     audio_files: list[Path] = field(default_factory=list)
+    analysis: SessionAnalysis = field(default_factory=SessionAnalysis)
