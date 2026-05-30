@@ -40,6 +40,33 @@ def main() -> None:
     subparsers.add_parser("capture-info", help="Show current capture capabilities")
     subparsers.add_parser("sources", help="List PipeWire/PulseAudio sources using pactl")
 
+    ui = subparsers.add_parser("ui", help="Open the minimal desktop UI")
+    ui.add_argument(
+        "--source",
+        action="append",
+        required=True,
+        help="Source mapping as label=pactl_source. Repeat for multiple sources.",
+    )
+    ui.add_argument("--chunk-seconds", type=float, default=10, help="Chunk size in seconds")
+    ui.add_argument("--recordings-dir", type=Path, default=Path("recordings"), help="Recorded chunks directory")
+    ui.add_argument("--audio-format", choices=("mp3", "wav"), default="mp3", help="Stored chunk audio format")
+    ui.add_argument("--sessions-dir", type=Path, help="Markdown sessions directory")
+    ui.add_argument("--stt-backend", help="STT backend. Default: YAA_STT_BACKEND or faster-whisper")
+    ui.add_argument("--stt-model", help="STT model. Default: YAA_STT_MODEL or small")
+    ui.add_argument("--stt-device", help="STT device. Default: YAA_STT_DEVICE or auto")
+    ui.add_argument("--stt-compute-type", help="STT compute type. Default: YAA_STT_COMPUTE_TYPE or auto")
+    ui.add_argument("--stt-workers", type=int, help="Concurrent STT workers. Default: YAA_STT_WORKERS or 1")
+    ui.add_argument("--target-language", help="Target language. Default: YAA_TARGET_LANGUAGE")
+    ui.add_argument("--live-analysis", action="store_true", help="Analyze the live transcript with the configured AI backend")
+    ui.add_argument("--ai-backend", help="AI backend. Default: YAA_AI_BACKEND or ollama")
+    ui.add_argument("--ollama-url", help="Ollama base URL. Default: YAA_OLLAMA_URL or http://localhost:11434")
+    ui.add_argument("--ollama-model", help="Ollama model. Default: YAA_OLLAMA_MODEL or gemma4:latest")
+    ui.add_argument("--analysis-interval-seconds", type=float, help="Minimum seconds between live analyses")
+    ui.add_argument("--analysis-min-new-segments", type=int, help="Minimum new transcript segments before live analysis")
+    ui.add_argument("--silence-mean-threshold-db", type=float, default=-50.0, help="Mean volume threshold below which chunks are considered silent")
+    ui.add_argument("--silence-peak-threshold-db", type=float, default=-35.0, help="Peak volume threshold below which chunks are considered silent")
+    ui.add_argument("--max-silent-chunks", type=int, default=0, help="Stop after all sources have this many consecutive silent chunks. 0 disables auto-stop")
+
     record = subparsers.add_parser("record", help="Record one pactl source to an audio file")
     record.add_argument("--source", required=True, help="PulseAudio-compatible source name from 'yaa sources'")
     record.add_argument("--output", type=Path, required=True, help="Output audio file")
@@ -93,6 +120,11 @@ def main() -> None:
         return
     if args.command == "record":
         _run_record(args)
+        return
+    if args.command == "ui":
+        from yaa.ui import run_ui
+
+        run_ui(args)
         return
 
     if args.command == "transcribe":
@@ -447,6 +479,7 @@ def _drain_completed_analysis(
     session.analysis = result.analysis
     output_path = writer.write(session)
     print(f"Updated live analysis for {result.segment_count} segments -> {output_path}")
+    _print_usage(result.analysis)
     return None
 
 
@@ -465,6 +498,7 @@ def _drain_remaining_analysis(
     session.analysis = result.analysis
     output_path = writer.write(session)
     print(f"Updated live analysis for {result.segment_count} segments -> {output_path}")
+    _print_usage(result.analysis)
 
 
 def _analyze_transcript(
@@ -555,6 +589,23 @@ def _should_stop_for_silence(silent_counts: dict[str, int], max_silent_chunks: i
     if max_silent_chunks <= 0:
         return False
     return all(count >= max_silent_chunks for count in silent_counts.values())
+
+
+def _print_usage(analysis: SessionAnalysis) -> None:
+    usage = analysis.usage
+    if not usage:
+        return
+    parts = []
+    if usage.prompt_tokens is not None:
+        parts.append(f"prompt_eval_count={usage.prompt_tokens}")
+    if usage.completion_tokens is not None:
+        parts.append(f"eval_count={usage.completion_tokens}")
+    if usage.total_tokens is not None:
+        parts.append(f"total_tokens={usage.total_tokens}")
+    if usage.total_duration_seconds is not None:
+        parts.append(f"total_duration_seconds={usage.total_duration_seconds:.2f}")
+    if parts:
+        print("LLM usage: " + " ".join(parts))
 
 
 if __name__ == "__main__":

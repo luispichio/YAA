@@ -22,6 +22,14 @@ class TranscriptSegment:
 
 
 @dataclass
+class LLMUsage:
+    prompt_tokens: int | None = None
+    completion_tokens: int | None = None
+    total_tokens: int | None = None
+    total_duration_seconds: float | None = None
+
+
+@dataclass
 class SessionAnalysis:
     interpretation: str = ""
     summary: str = ""
@@ -32,6 +40,7 @@ class SessionAnalysis:
     clarifications: str = ""
     private_feedback: str = ""
     updated_at: datetime | None = None
+    usage: LLMUsage | None = None
 
 
 @dataclass

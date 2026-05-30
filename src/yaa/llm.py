@@ -5,7 +5,7 @@ from datetime import datetime
 from typing import Protocol
 from urllib import error, request
 
-from yaa.domain import SessionAnalysis, TranscriptSegment
+from yaa.domain import LLMUsage, SessionAnalysis, TranscriptSegment
 
 
 class LLMProvider(Protocol):
@@ -43,10 +43,12 @@ class OllamaProvider:
         previous_summary: str = "",
     ) -> SessionAnalysis:
         prompt = _build_live_analysis_prompt(transcript, target_language, previous_summary)
-        response = self._generate(prompt)
-        return _parse_analysis_sections(response)
+        response, usage = self._generate(prompt)
+        analysis = _parse_analysis_sections(response)
+        analysis.usage = usage
+        return analysis
 
-    def _generate(self, prompt: str) -> str:
+    def _generate(self, prompt: str) -> tuple[str, LLMUsage]:
         payload = {
             "model": self.model,
             "prompt": prompt,
@@ -67,7 +69,13 @@ class OllamaProvider:
                 body = json.loads(response.read().decode("utf-8"))
         except error.URLError as exc:
             raise RuntimeError(f"Ollama request failed: {exc}") from exc
-        return str(body.get("response", "")).strip()
+        usage = LLMUsage(
+            prompt_tokens=_int_or_none(body.get("prompt_eval_count")),
+            completion_tokens=_int_or_none(body.get("eval_count")),
+            total_tokens=_sum_optional(body.get("prompt_eval_count"), body.get("eval_count")),
+            total_duration_seconds=_duration_seconds(body.get("total_duration")),
+        )
+        return str(body.get("response", "")).strip(), usage
 
 
 def build_llm_provider(provider_name: str, ollama_url: str, ollama_model: str) -> LLMProvider:
@@ -158,3 +166,23 @@ def _parse_analysis_sections(text: str) -> SessionAnalysis:
         private_feedback=values["Private Assistant Feedback"],
         updated_at=datetime.now(),
     )
+
+
+def _int_or_none(value: object) -> int | None:
+    if isinstance(value, int):
+        return value
+    return None
+
+
+def _sum_optional(left: object, right: object) -> int | None:
+    left_int = _int_or_none(left)
+    right_int = _int_or_none(right)
+    if left_int is None and right_int is None:
+        return None
+    return (left_int or 0) + (right_int or 0)
+
+
+def _duration_seconds(value: object) -> float | None:
+    if not isinstance(value, int):
+        return None
+    return value / 1_000_000_000

@@ -25,10 +25,10 @@ class MarkdownSessionWriter:
             f"- Target language: {session.target_language}",
             f"- STT: {session.stt_backend}",
             f"- AI backend: {session.ai_backend}",
-            "",
-            "## Sources",
-            "",
         ]
+        if session.analysis.usage:
+            lines.extend(_usage_lines(session.analysis.usage))
+        lines.extend(["", "## Sources", ""])
 
         if session.sources:
             for source in session.sources:
@@ -110,3 +110,20 @@ def _analysis_timestamp(session: Session) -> str:
     if not session.analysis.updated_at:
         return "_No live analysis yet._"
     return f"_Last updated: {session.analysis.updated_at.isoformat(timespec='seconds')}_\n"
+
+
+def _usage_lines(usage: object) -> list[str]:
+    lines = []
+    prompt_tokens = getattr(usage, "prompt_tokens", None)
+    completion_tokens = getattr(usage, "completion_tokens", None)
+    total_tokens = getattr(usage, "total_tokens", None)
+    duration = getattr(usage, "total_duration_seconds", None)
+    if prompt_tokens is not None:
+        lines.append(f"- LLM prompt tokens: {prompt_tokens}")
+    if completion_tokens is not None:
+        lines.append(f"- LLM completion tokens: {completion_tokens}")
+    if total_tokens is not None:
+        lines.append(f"- LLM total tokens: {total_tokens}")
+    if duration is not None:
+        lines.append(f"- LLM total duration seconds: {duration:.2f}")
+    return lines

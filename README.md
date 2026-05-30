@@ -381,6 +381,22 @@ yaa listen \
 
 `listen` corre hasta `Ctrl+C` si no se define `--max-chunks`.
 
+### UI minima
+
+YAA incluye una UI minima con Tkinter para iniciar, detener y crear sesiones nuevas usando el mismo pipeline de `listen`.
+
+```bash
+yaa ui \
+  --source mic=alsa_input.usb-Logitech_G_series_G435_Wireless_Gaming_Headset_202105190004-00.mono-fallback \
+  --source system=alsa_output.usb-Logitech_G_series_G435_Wireless_Gaming_Headset_202105190004-00.analog-stereo.monitor \
+  --chunk-seconds 10 \
+  --stt-workers 2 \
+  --live-analysis \
+  --ollama-model gemma4:latest
+```
+
+La UI muestra transcripcion, secciones IA, Markdown completo, logs del proceso y metricas basicas. Si Ollama devuelve uso de tokens, se muestra en metadata del Markdown y en la barra superior de la UI.
+
 ### Estado de captura
 
 ```bash

@@ -40,6 +40,7 @@ El diseno debe contemplar dos tipos de fuente:
 - Analisis IA vivo: opt-in via `--live-analysis`, con intervalo configurable via `YAA_LLM_INTERVAL_SECONDS`.
 - Backend externo: configurable, no obligatorio.
 - Salida inicial: terminal y Markdown.
+- UI minima: `yaa ui` con Tkinter, usando el pipeline de `yaa listen` como proceso hijo.
 - Latencia: no critica para la primera POC.
 
 ## Principios De Implementacion
