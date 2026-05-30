@@ -19,7 +19,7 @@ Construir un pipeline modular capaz de:
 - Opcionalmente grabar audio de la sesion.
 - Opcionalmente buscar contexto en internet sobre puntos clave o dudas surgidas durante la conversacion.
 
-El idioma destino inicial es espanol rioplatense, pero debe ser configurable.
+El idioma destino inicial es español latino, pero debe ser configurable.
 
 ## Plataforma Inicial
 
@@ -158,15 +158,16 @@ El diseno debe evitar acoplar el pipeline a un proveedor unico.
 
 Backends previstos:
 
-- `OllamaProvider` para modelos locales.
-- `ExternalAPIProvider` para APIs externas configurables.
+- `OpenAICompatibleProvider` para Ollama local, OpenAI y servidores compatibles.
 - `NoopProvider` o passthrough para depuracion.
 
 Variables conceptuales de configuracion:
 
 ```text
 YAA_AI_BACKEND=ollama
-YAA_OLLAMA_MODEL=qwen3:8b
+YAA_LLM_BASE_URL=http://localhost:11434/v1
+YAA_LLM_MODEL=gemma4:latest
+YAA_LLM_API_KEY_ENV=YAA_LLM_API_KEY
 YAA_TARGET_LANGUAGE=es-AR
 YAA_STT_MODEL=small
 YAA_STT_DEVICE=auto
@@ -245,7 +246,7 @@ Opciones utiles:
 ```bash
 YAA_STT_MODEL=small yaa transcribe audio.wav --source mic
 YAA_STT_MODEL=medium YAA_STT_DEVICE=cpu YAA_STT_COMPUTE_TYPE=int8 yaa transcribe audio.wav
-YAA_TARGET_LANGUAGE="espanol rioplatense" yaa transcribe audio.wav
+YAA_TARGET_LANGUAGE="español latino" yaa transcribe audio.wav
 YAA_SESSIONS_DIR=sessions yaa transcribe audio.wav
 ```
 
@@ -297,9 +298,9 @@ yaa listen \
   --stt-workers 2
 ```
 
-### Analisis vivo con Ollama
+### Analisis vivo con backend OpenAI-compatible
 
-`listen` puede analizar la transcripcion en vivo con Ollama sin bloquear captura ni STT. El analisis se ejecuta en un worker separado, con un solo pedido pendiente a la vez, y actualiza las secciones IA del Markdown.
+`listen` puede analizar la transcripcion en vivo con un backend OpenAI-compatible sin bloquear captura ni STT. Ollama se usa por defecto via `http://localhost:11434/v1`, pero tambien se puede apuntar a OpenAI, LM Studio, vLLM u otro servidor compatible.
 
 ```bash
 yaa listen \
@@ -315,10 +316,21 @@ Opciones utiles:
 
 ```bash
 YAA_AI_BACKEND=ollama
-YAA_OLLAMA_URL=http://localhost:11434
-YAA_OLLAMA_MODEL=gemma4:latest
+YAA_LLM_BASE_URL=http://localhost:11434/v1
+YAA_LLM_MODEL=gemma4:latest
 YAA_LLM_INTERVAL_SECONDS=30
 YAA_LLM_MIN_NEW_SEGMENTS=3
+```
+
+Para OpenAI:
+
+```bash
+export OPENAI_API_KEY=...
+YAA_AI_BACKEND=openai \
+YAA_LLM_BASE_URL=https://api.openai.com/v1 \
+YAA_LLM_MODEL=gpt-4.1-mini \
+YAA_LLM_API_KEY_ENV=OPENAI_API_KEY \
+yaa listen ... --live-analysis
 ```
 
 Para smoke tests sin usar Ollama:

@@ -15,7 +15,6 @@ from tkinter import (
     END,
     LEFT,
     RIGHT,
-    TOP,
     X,
     BooleanVar,
     Button,
@@ -79,8 +78,23 @@ class YaaTkApp:
         self.session_id: str | None = None
         self.session_path: Path | None = None
         self.last_markdown = ""
+        self.last_transcript = ""
+        self.last_analysis = ""
         self.available_sources: list[PactlSource] = []
         self.source_rows: list[SourceRow] = []
+        self.metrics = {
+            "chunks_total": 0,
+            "chunks_audio": 0,
+            "chunks_silent": 0,
+            "stt_queued": 0,
+            "stt_done": 0,
+            "stt_pending": 0,
+            "stt_skipped": 0,
+            "analysis_queued": 0,
+            "analysis_done": 0,
+            "analysis_pending": 0,
+            "segments": 0,
+        }
 
         self.root = Tk()
         self.root.title("YAA")
@@ -90,9 +104,9 @@ class YaaTkApp:
         self.status_var = StringVar(value="Session: idle")
         self.session_var = StringVar(value="File: -")
         self.tokens_var = StringVar(value="Tokens: unavailable")
-        self.capture_var = StringVar(value="Capture: idle")
-        self.stt_var = StringVar(value="STT: idle")
-        self.ai_var = StringVar(value="AI: idle")
+        self.capture_var = StringVar(value="Chunks: 0 total | 0 audio | 0 silent")
+        self.stt_var = StringVar(value="STT: 0 queued | 0 done | 0 pending | 0 skipped")
+        self.ai_var = StringVar(value="AI: 0 queued | 0 done | 0 pending | 0 segments")
         self.chunk_var = StringVar(value="Last chunk: -")
         self.config_var = StringVar(value=f"Config: {user_config_path()}")
 
@@ -172,10 +186,14 @@ class YaaTkApp:
         self.session_id = datetime.now().strftime("%Y%m%d-%H%M%S")
         self.session_path = self.sessions_dir / f"{self.session_id}.md"
         self.last_markdown = ""
-        self._set_text(self.transcript_text, "")
-        self._set_text(self.analysis_text, "")
-        self._set_text(self.markdown_text, "")
-        self._set_text(self.log_text, "")
+        self.last_transcript = ""
+        self.last_analysis = ""
+        for key in self.metrics:
+            self.metrics[key] = 0
+        self._replace_text(self.transcript_text, "")
+        self._replace_text(self.analysis_text, "")
+        self._replace_text(self.markdown_text, "")
+        self._replace_text(self.log_text, "")
 
         command = self._listen_command(self.session_id)
         self.process = subprocess.Popen(
@@ -189,9 +207,7 @@ class YaaTkApp:
         )
         threading.Thread(target=self._read_process_output, daemon=True).start()
         self.status_var.set("Session: recording")
-        self.capture_var.set("Capture: starting")
-        self.stt_var.set("STT: idle")
-        self.ai_var.set("AI: waiting")
+        self._refresh_metric_labels()
         self.session_var.set(f"File: {self.session_path}")
         self.start_button.configure(state="disabled")
         self.stop_button.configure(state="normal")
@@ -260,9 +276,9 @@ class YaaTkApp:
             "--ai-backend",
             config.ai_backend,
             "--ollama-url",
-            config.ollama_url,
+            config.llm_base_url,
             "--ollama-model",
-            config.ollama_model,
+            config.llm_model,
             "--analysis-interval-seconds",
             str(config.analysis_interval_seconds),
             "--analysis-min-new-segments",
@@ -300,14 +316,21 @@ class YaaTkApp:
             markdown = self.session_path.read_text(encoding="utf-8")
             if markdown != self.last_markdown:
                 self.last_markdown = markdown
-                self._set_text(self.markdown_text, markdown)
-                self._set_text(self.transcript_text, _extract_section(markdown, "Transcript"))
-                self._set_text(self.analysis_text, _extract_analysis(markdown))
+                transcript = _extract_section(markdown, "Transcript")
+                analysis = _extract_analysis(markdown)
+                self._update_text(self.markdown_text, markdown)
+                self._update_text(self.transcript_text, transcript, append_preferred=True, previous=self.last_transcript)
+                self._update_text(self.analysis_text, analysis, previous=self.last_analysis)
+                self.last_transcript = transcript
+                self.last_analysis = analysis
         self.root.after(1000, self._poll_session_file)
 
     def _update_state_from_log(self, line: str) -> None:
+        if line.startswith("EVENT "):
+            self._update_state_from_event(_parse_event(line))
+            return
         if line.startswith("Session started"):
-            self.capture_var.set("Capture: recording chunks")
+            self.status_var.set("Session: recording")
         elif line.startswith("Queued ") and "for transcription" in line:
             self.capture_var.set("Capture: audio detected")
             self.stt_var.set(_pending_label("STT: queued", line))
@@ -330,13 +353,62 @@ class YaaTkApp:
         elif line.startswith("Process exited"):
             self.status_var.set("Session: idle")
         if line.startswith("LLM usage:"):
-            self.tokens_var.set(f"Tokens: {line.removeprefix('LLM usage:').strip()}")
+            self.tokens_var.set(_format_usage_line(line))
+
+    def _update_state_from_event(self, event: dict[str, str]) -> None:
+        name = event.get("name", "")
+        if name == "session_started":
+            self.status_var.set("Session: recording")
+            if event.get("path"):
+                self.session_var.set(f"File: {event['path']}")
+        elif name == "chunk_recorded":
+            self.metrics["chunks_total"] += 1
+            if event.get("has_audio") == "true":
+                self.metrics["chunks_audio"] += 1
+            else:
+                self.metrics["chunks_silent"] += 1
+            self.chunk_var.set(
+                f"Last chunk: {event.get('label', '-')}-{event.get('index', '-')} "
+                f"mean={event.get('mean', '?')} peak={event.get('peak', '?')}"
+            )
+        elif name == "stt_queued":
+            self.metrics["stt_queued"] += 1
+            self.metrics["stt_pending"] = _int_event(event, "pending", self.metrics["stt_pending"])
+        elif name == "stt_done":
+            self.metrics["stt_done"] += 1
+            self.metrics["stt_pending"] = _int_event(event, "pending", self.metrics["stt_pending"])
+            self.metrics["segments"] = _int_event(event, "transcript_segments", self.metrics["segments"])
+        elif name == "stt_skipped_silent":
+            self.metrics["stt_skipped"] += 1
+        elif name == "analysis_queued":
+            self.metrics["analysis_queued"] += 1
+            self.metrics["analysis_pending"] = max(0, self.metrics["analysis_queued"] - self.metrics["analysis_done"])
+        elif name == "analysis_done":
+            self.metrics["analysis_done"] += 1
+            self.metrics["analysis_pending"] = max(0, self.metrics["analysis_queued"] - self.metrics["analysis_done"])
+            self.metrics["segments"] = _int_event(event, "segment_count", self.metrics["segments"])
+            self.tokens_var.set(_format_tokens_event(event))
+        elif name == "session_stopping":
+            self.status_var.set("Session: stopping")
+        self._refresh_metric_labels()
+
+    def _refresh_metric_labels(self) -> None:
+        self.capture_var.set(
+            f"Chunks: {self.metrics['chunks_total']} total | "
+            f"{self.metrics['chunks_audio']} audio | {self.metrics['chunks_silent']} silent"
+        )
+        self.stt_var.set(
+            f"STT: {self.metrics['stt_queued']} queued | {self.metrics['stt_done']} done | "
+            f"{self.metrics['stt_pending']} pending | {self.metrics['stt_skipped']} skipped"
+        )
+        self.ai_var.set(
+            f"AI: {self.metrics['analysis_queued']} queued | {self.metrics['analysis_done']} done | "
+            f"{self.metrics['analysis_pending']} pending | {self.metrics['segments']} segments"
+        )
 
     def _set_stopped(self) -> None:
         self.status_var.set("Session: idle")
-        self.capture_var.set("Capture: idle")
-        self.stt_var.set("STT: idle")
-        self.ai_var.set("AI: idle")
+        self._refresh_metric_labels()
         self.start_button.configure(state="normal")
         self.stop_button.configure(state="disabled")
 
@@ -395,51 +467,69 @@ class YaaTkApp:
         self.log_text.insert(END, line + "\n")
         self.log_text.see(END)
 
-    def _set_text(self, widget: Text, value: str) -> None:
+    def _replace_text(self, widget: Text, value: str) -> None:
         widget.delete("1.0", END)
         widget.insert("1.0", value)
 
+    def _update_text(self, widget: Text, value: str, append_preferred: bool = False, previous: str = "") -> None:
+        at_bottom = widget.yview()[1] > 0.98
+        top = widget.yview()[0]
+        if append_preferred and previous and value.startswith(previous):
+            widget.insert(END, value[len(previous):])
+        else:
+            widget.delete("1.0", END)
+            widget.insert("1.0", value)
+        if at_bottom:
+            widget.see(END)
+        else:
+            widget.yview_moveto(top)
+
 
 class SettingsDialog:
+    AUDIO_FORMATS = ("mp3", "wav")
+    STT_BACKENDS = ("faster-whisper", "noop")
+    STT_MODELS = {
+        "faster-whisper": ("tiny", "base", "small", "medium", "large-v3", "distil-large-v3"),
+        "noop": ("noop",),
+    }
+    STT_DEVICES = ("auto", "cpu", "cuda")
+    STT_COMPUTE_TYPES = ("auto", "int8", "float16", "float32")
+    AI_BACKENDS = ("ollama", "openai-compatible", "openai", "noop")
+
     def __init__(self, root: Tk, config: UserConfig, on_save: object) -> None:
         self.config = replace(config)
         self.on_save = on_save
         self.window = Toplevel(root)
         self.window.title("YAA Settings")
-        self.window.geometry("620x620")
+        self.window.geometry("760x760")
+        self.window.minsize(680, 620)
         self.vars: dict[str, StringVar | BooleanVar] = {}
         self._build()
 
     def _build(self) -> None:
         body = Frame(self.window)
-        body.pack(fill=BOTH, expand=True, padx=12, pady=12)
-        fields = [
-            ("target_language", "Target language"),
-            ("chunk_seconds", "Chunk seconds"),
-            ("audio_format", "Audio format"),
-            ("sessions_dir", "Sessions dir"),
-            ("recordings_dir", "Recordings dir"),
-            ("stt_backend", "STT backend"),
-            ("stt_model", "STT model"),
-            ("stt_device", "STT device"),
-            ("stt_compute_type", "STT compute type"),
-            ("stt_workers", "STT workers"),
-            ("ai_backend", "AI backend"),
-            ("ollama_url", "Ollama URL"),
-            ("ollama_model", "Ollama model"),
-            ("analysis_interval_seconds", "Analysis interval seconds"),
-            ("analysis_min_new_segments", "Analysis min new segments"),
-            ("silence_mean_threshold_db", "Silence mean threshold dB"),
-            ("silence_peak_threshold_db", "Silence peak threshold dB"),
-            ("max_silent_chunks", "Max silent chunks"),
-        ]
-        for key, label in fields:
-            row = Frame(body)
-            row.pack(fill=X, pady=3)
-            Label(row, text=label, width=28, anchor="w").pack(side=LEFT)
-            var = StringVar(value=str(getattr(self.config, key)))
-            self.vars[key] = var
-            Entry(row, textvariable=var).pack(side=LEFT, fill=X, expand=True)
+        body.pack(fill=BOTH, expand=True, padx=12, pady=(12, 8))
+        self._add_entry(body, "target_language", "Target language")
+        self._add_entry(body, "sessions_dir", "Sessions dir")
+        self._add_entry(body, "recordings_dir", "Recordings dir")
+        self._add_numeric(body, "chunk_seconds", "Chunk seconds")
+        self._add_combo(body, "audio_format", "Audio format", self.AUDIO_FORMATS)
+
+        self._add_combo(body, "stt_backend", "STT backend", self.STT_BACKENDS, on_change=self._on_stt_backend_changed)
+        self.stt_model_combo = self._add_combo(body, "stt_model", "STT model", self._stt_model_values())
+        self._add_combo(body, "stt_device", "STT device", self.STT_DEVICES)
+        self._add_combo(body, "stt_compute_type", "STT compute type", self.STT_COMPUTE_TYPES)
+        self._add_numeric(body, "stt_workers", "STT workers")
+
+        self._add_combo(body, "ai_backend", "AI backend", self.AI_BACKENDS)
+        self._add_entry(body, "llm_base_url", "LLM base URL")
+        self._add_entry(body, "llm_model", "LLM model")
+        self._add_entry(body, "llm_api_key_env", "LLM API key env")
+        self._add_numeric(body, "analysis_interval_seconds", "Analysis interval seconds")
+        self._add_numeric(body, "analysis_min_new_segments", "Analysis min new segments")
+        self._add_numeric(body, "silence_mean_threshold_db", "Silence mean threshold dB")
+        self._add_numeric(body, "silence_peak_threshold_db", "Silence peak threshold dB")
+        self._add_numeric(body, "max_silent_chunks", "Max silent chunks")
 
         live_row = Frame(body)
         live_row.pack(fill=X, pady=8)
@@ -452,27 +542,75 @@ class SettingsDialog:
         Button(buttons, text="Cancel", command=self.window.destroy).pack(side=RIGHT, padx=(6, 0))
         Button(buttons, text="Save", command=self._save).pack(side=RIGHT)
 
+    def _add_entry(self, parent: Frame, key: str, label: str) -> None:
+        row = Frame(parent)
+        row.pack(fill=X, pady=3)
+        Label(row, text=label, width=30, anchor="w").pack(side=LEFT)
+        var = StringVar(value=str(getattr(self.config, key)))
+        self.vars[key] = var
+        Entry(row, textvariable=var).pack(side=LEFT, fill=X, expand=True)
+
+    def _add_numeric(self, parent: Frame, key: str, label: str) -> None:
+        row = Frame(parent)
+        row.pack(fill=X, pady=3)
+        Label(row, text=label, width=30, anchor="w").pack(side=LEFT)
+        var = StringVar(value=str(getattr(self.config, key)))
+        self.vars[key] = var
+        Entry(row, textvariable=var, width=16).pack(side=LEFT)
+
+    def _add_combo(
+        self,
+        parent: Frame,
+        key: str,
+        label: str,
+        values: tuple[str, ...],
+        on_change: object | None = None,
+    ) -> ttk.Combobox:
+        row = Frame(parent)
+        row.pack(fill=X, pady=3)
+        Label(row, text=label, width=30, anchor="w").pack(side=LEFT)
+        var = StringVar(value=str(getattr(self.config, key)))
+        self.vars[key] = var
+        combo = ttk.Combobox(row, textvariable=var, values=values, state="readonly")
+        combo.pack(side=LEFT, fill=X, expand=True)
+        if on_change:
+            combo.bind("<<ComboboxSelected>>", lambda _event: on_change())
+        return combo
+
+    def _on_stt_backend_changed(self) -> None:
+        values = self._stt_model_values()
+        self.stt_model_combo.configure(values=values)
+        current = self._value("stt_model")
+        if current not in values:
+            self.vars["stt_model"].set(values[0])
+
+    def _stt_model_values(self) -> tuple[str, ...]:
+        backend = self._value("stt_backend") if "stt_backend" in self.vars else self.config.stt_backend
+        return self.STT_MODELS.get(backend, self.STT_MODELS["faster-whisper"])
+
     def _save(self) -> None:
         try:
-            self.config.chunk_seconds = float(self._value("chunk_seconds"))
-            self.config.audio_format = self._value("audio_format")
+            self.config.chunk_seconds = self._float_value("chunk_seconds", minimum=0.001)
+            self.config.audio_format = self._choice_value("audio_format", self.AUDIO_FORMATS)
             self.config.sessions_dir = self._value("sessions_dir")
             self.config.recordings_dir = self._value("recordings_dir")
-            self.config.stt_backend = self._value("stt_backend")
-            self.config.stt_model = self._value("stt_model")
-            self.config.stt_device = self._value("stt_device")
-            self.config.stt_compute_type = self._value("stt_compute_type")
-            self.config.stt_workers = int(self._value("stt_workers"))
+            self.config.stt_backend = self._choice_value("stt_backend", self.STT_BACKENDS)
+            self.config.stt_model = self._choice_value("stt_model", self._stt_model_values())
+            self.config.stt_device = self._choice_value("stt_device", self.STT_DEVICES)
+            self.config.stt_compute_type = self._choice_value("stt_compute_type", self.STT_COMPUTE_TYPES)
+            self.config.stt_workers = self._int_value("stt_workers", minimum=1)
             self.config.target_language = self._value("target_language")
             self.config.live_analysis = bool(self.vars["live_analysis"].get())
-            self.config.ai_backend = self._value("ai_backend")
-            self.config.ollama_url = self._value("ollama_url")
-            self.config.ollama_model = self._value("ollama_model")
-            self.config.analysis_interval_seconds = float(self._value("analysis_interval_seconds"))
-            self.config.analysis_min_new_segments = int(self._value("analysis_min_new_segments"))
-            self.config.silence_mean_threshold_db = float(self._value("silence_mean_threshold_db"))
-            self.config.silence_peak_threshold_db = float(self._value("silence_peak_threshold_db"))
-            self.config.max_silent_chunks = int(self._value("max_silent_chunks"))
+            self.config.ai_backend = self._choice_value("ai_backend", self.AI_BACKENDS)
+            self.config.llm_base_url = self._value("llm_base_url")
+            self.config.llm_model = self._value("llm_model")
+            self.config.llm_api_key_env = self._value("llm_api_key_env")
+            self.config.analysis_interval_seconds = self._float_value("analysis_interval_seconds", minimum=0.0)
+            self.config.analysis_min_new_segments = self._int_value("analysis_min_new_segments", minimum=1)
+            self.config.silence_mean_threshold_db = self._float_value("silence_mean_threshold_db")
+            self.config.silence_peak_threshold_db = self._float_value("silence_peak_threshold_db")
+            self.config.max_silent_chunks = self._int_value("max_silent_chunks", minimum=0)
+            self._validate_required_text()
         except ValueError as exc:
             messagebox.showerror("YAA", f"Invalid settings: {exc}")
             return
@@ -481,6 +619,44 @@ class SettingsDialog:
 
     def _value(self, key: str) -> str:
         return str(self.vars[key].get()).strip()
+
+    def _choice_value(self, key: str, values: tuple[str, ...]) -> str:
+        value = self._value(key)
+        if value not in values:
+            raise ValueError(f"{key} must be one of: {', '.join(values)}")
+        return value
+
+    def _float_value(self, key: str, minimum: float | None = None) -> float:
+        try:
+            value = float(self._value(key))
+        except ValueError as exc:
+            raise ValueError(f"{key} must be a number") from exc
+        if minimum is not None and value < minimum:
+            raise ValueError(f"{key} must be >= {minimum}")
+        return value
+
+    def _int_value(self, key: str, minimum: int | None = None) -> int:
+        try:
+            value = int(self._value(key))
+        except ValueError as exc:
+            raise ValueError(f"{key} must be an integer") from exc
+        if minimum is not None and value < minimum:
+            raise ValueError(f"{key} must be >= {minimum}")
+        return value
+
+    def _validate_required_text(self) -> None:
+        if not self.config.target_language:
+            raise ValueError("target_language is required")
+        if not self.config.sessions_dir:
+            raise ValueError("sessions_dir is required")
+        if not self.config.recordings_dir:
+            raise ValueError("recordings_dir is required")
+        if self.config.stt_backend != "noop" and not self.config.stt_model:
+            raise ValueError("stt_model is required unless STT backend is noop")
+        if self.config.ai_backend != "noop" and not self.config.llm_base_url:
+            raise ValueError("llm_base_url is required unless AI backend is noop")
+        if self.config.ai_backend != "noop" and not self.config.llm_model:
+            raise ValueError("llm_model is required unless AI backend is noop")
 
 
 def _config_from_args(config: UserConfig, args: argparse.Namespace) -> UserConfig:
@@ -497,8 +673,10 @@ def _config_from_args(config: UserConfig, args: argparse.Namespace) -> UserConfi
     _override(config, "stt_workers", args.stt_workers)
     _override(config, "target_language", args.target_language)
     _override(config, "ai_backend", args.ai_backend)
-    _override(config, "ollama_url", args.ollama_url)
-    _override(config, "ollama_model", args.ollama_model)
+    if args.ollama_url:
+        config.llm_base_url = _ollama_v1_url(args.ollama_url)
+    if args.ollama_model:
+        config.llm_model = args.ollama_model
     _override(config, "analysis_interval_seconds", args.analysis_interval_seconds)
     _override(config, "analysis_min_new_segments", args.analysis_min_new_segments)
     _override(config, "silence_mean_threshold_db", args.silence_mean_threshold_db)
@@ -519,6 +697,13 @@ def _parse_source_mapping(value: str) -> SourceSelection:
         return SourceSelection(label="source", name=value, enabled=True)
     label, name = value.split("=", 1)
     return SourceSelection(label=label.strip(), name=name.strip(), enabled=True)
+
+
+def _ollama_v1_url(url: str) -> str:
+    stripped = url.rstrip("/")
+    if stripped.endswith("/v1"):
+        return stripped
+    return f"{stripped}/v1"
 
 
 def _default_source_rows(sources: list[PactlSource]) -> list[SourceSelection]:
@@ -584,3 +769,49 @@ def _chunk_name(line: str) -> str:
     if len(parts) >= 2:
         return parts[1]
     return "-"
+
+
+def _parse_event(line: str) -> dict[str, str]:
+    parts = line.split()
+    if len(parts) < 2:
+        return {}
+    event = {"name": parts[1]}
+    for part in parts[2:]:
+        if "=" not in part:
+            continue
+        key, value = part.split("=", 1)
+        event[key] = value.replace("%20", " ")
+    return event
+
+
+def _int_event(event: dict[str, str], key: str, fallback: int) -> int:
+    try:
+        return int(event.get(key, ""))
+    except ValueError:
+        return fallback
+
+
+def _format_tokens_event(event: dict[str, str]) -> str:
+    prompt = event.get("prompt_tokens", "?")
+    completion = event.get("completion_tokens", "?")
+    total = event.get("total_tokens", "?")
+    duration = event.get("duration_seconds")
+    suffix = f" / {duration}s" if duration else ""
+    return f"Tokens: {prompt} in / {completion} out / {total} total{suffix}"
+
+
+def _format_usage_line(line: str) -> str:
+    event = {"name": "usage"}
+    for part in line.removeprefix("LLM usage:").strip().split():
+        if "=" not in part:
+            continue
+        key, value = part.split("=", 1)
+        if key == "prompt_eval_count":
+            event["prompt_tokens"] = value
+        elif key == "eval_count":
+            event["completion_tokens"] = value
+        elif key == "total_tokens":
+            event["total_tokens"] = value
+        elif key == "total_duration_seconds":
+            event["duration_seconds"] = value
+    return _format_tokens_event(event)

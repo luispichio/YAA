@@ -204,8 +204,9 @@ def _run_listen(args: argparse.Namespace) -> None:
     if args.max_silent_chunks < 0:
         raise SystemExit("--max-silent-chunks must be >= 0")
     ai_backend = args.ai_backend or config.ai_backend
-    ollama_url = args.ollama_url or config.ollama_url
-    ollama_model = args.ollama_model or config.ollama_model
+    llm_base_url = _llm_base_url(args, config)
+    llm_model = args.ollama_model or config.llm_model
+    llm_api_key_env = config.llm_api_key_env
     analysis_interval_seconds = (
         args.analysis_interval_seconds
         if args.analysis_interval_seconds is not None
@@ -232,7 +233,7 @@ def _run_listen(args: argparse.Namespace) -> None:
         created_at=session_started_at,
         target_language=target_language,
         stt_backend=_format_stt_backend(stt_backend, stt_model, stt_device, stt_compute_type),
-        ai_backend=_format_ai_backend(ai_backend, ollama_model),
+        ai_backend=_format_ai_backend(ai_backend, llm_model, llm_base_url),
         sources=[
             AudioSource(name=label, kind=label, description=source)
             for label, source in mappings.items()
@@ -240,6 +241,7 @@ def _run_listen(args: argparse.Namespace) -> None:
     )
     output_path = writer.write(session)
     print(f"Session started: {output_path}")
+    _print_event("session_started", path=str(output_path), sources=len(mappings))
     print("Press Ctrl+C to stop.")
 
     stop_event = threading.Event()
@@ -294,12 +296,31 @@ def _run_listen(args: argparse.Namespace) -> None:
                             stt_compute_type,
                         )
                         pending_transcriptions.add(future)
+                        _print_event(
+                            "chunk_recorded",
+                            label=item.label,
+                            index=item.chunk_index,
+                            has_audio="true",
+                            mean=_format_db(item.mean_volume_db),
+                            peak=_format_db(item.max_volume_db),
+                            total_audio=sum(1 for path in session.audio_files if path),
+                        )
+                        _print_event("stt_queued", pending=len(pending_transcriptions))
                         print(
                             f"Queued {item.path.name} for transcription "
                             f"({_format_volume(item)}, pending={len(pending_transcriptions)})"
                         )
                     else:
                         silent_counts[item.label] += 1
+                        _print_event(
+                            "chunk_recorded",
+                            label=item.label,
+                            index=item.chunk_index,
+                            has_audio="false",
+                            mean=_format_db(item.mean_volume_db),
+                            peak=_format_db(item.max_volume_db),
+                        )
+                        _print_event("stt_skipped_silent", label=item.label, silent=silent_counts[item.label])
                         print(
                             f"Skipped silent chunk {item.path.name} "
                             f"({_format_volume(item)}, silent={silent_counts[item.label]})"
@@ -322,8 +343,9 @@ def _run_listen(args: argparse.Namespace) -> None:
                         analysis_executor,
                         session,
                         ai_backend,
-                        ollama_url,
-                        ollama_model,
+                        llm_base_url,
+                        llm_model,
+                        llm_api_key_env,
                         analysis_interval_seconds,
                         analysis_min_new_segments,
                         analyzed_segment_count,
@@ -331,6 +353,7 @@ def _run_listen(args: argparse.Namespace) -> None:
                     )
         except KeyboardInterrupt:
             print("Stopping capture...")
+            _print_event("session_stopping")
             stop_event.set()
             _drain_remaining_transcriptions(pending_transcriptions, session, session_started_at, writer)
             _drain_remaining_analysis(pending_analysis, session, writer)
@@ -432,8 +455,9 @@ def _maybe_queue_live_analysis(
     executor: ThreadPoolExecutor,
     session: Session,
     ai_backend: str,
-    ollama_url: str,
-    ollama_model: str,
+    llm_base_url: str,
+    llm_model: str,
+    llm_api_key_env: str,
     interval_seconds: float,
     min_new_segments: int,
     analyzed_segment_count: int,
@@ -456,10 +480,12 @@ def _maybe_queue_live_analysis(
         session.target_language,
         previous_summary,
         ai_backend,
-        ollama_url,
-        ollama_model,
+        llm_base_url,
+        llm_model,
+        llm_api_key_env,
     )
     print(f"Queued live analysis for {current_count} transcript segments")
+    _print_event("analysis_queued", segment_count=current_count)
     return future, current_count, now
 
 
@@ -479,6 +505,7 @@ def _drain_completed_analysis(
     output_path = writer.write(session)
     print(f"Updated live analysis for {result.segment_count} segments -> {output_path}")
     _print_usage(result.analysis)
+    _print_event("analysis_done", segment_count=result.segment_count, **_usage_event_values(result.analysis))
     return None
 
 
@@ -498,6 +525,7 @@ def _drain_remaining_analysis(
     output_path = writer.write(session)
     print(f"Updated live analysis for {result.segment_count} segments -> {output_path}")
     _print_usage(result.analysis)
+    _print_event("analysis_done", segment_count=result.segment_count, **_usage_event_values(result.analysis))
 
 
 def _analyze_transcript(
@@ -505,10 +533,11 @@ def _analyze_transcript(
     target_language: str,
     previous_summary: str,
     ai_backend: str,
-    ollama_url: str,
-    ollama_model: str,
+    llm_base_url: str,
+    llm_model: str,
+    llm_api_key_env: str,
 ) -> AnalysisResult:
-    provider = build_llm_provider(ai_backend, ollama_url, ollama_model)
+    provider = build_llm_provider(ai_backend, llm_base_url, llm_model, llm_api_key_env)
     analysis = provider.analyze_transcript(transcript, target_language, previous_summary)
     return AnalysisResult(analysis=analysis, segment_count=len(transcript))
 
@@ -523,6 +552,7 @@ def _apply_transcription_result(
     session.transcript.extend(_offset_segments(result.segments, result.chunk, session_started_at))
     session.transcript.sort(key=lambda segment: (segment.start_seconds, segment.source))
     output_path = writer.write(session)
+    _print_event("stt_done", pending=pending_count, segments=len(result.segments), transcript_segments=len(session.transcript))
     print(f"Transcribed {result.chunk.path.name} -> {output_path} (pending={pending_count})")
 
 
@@ -566,10 +596,23 @@ def _format_stt_backend(provider_name: str, model: str, device: str, compute_typ
     return f"{provider_name}:{model} device={device} compute={compute_type}"
 
 
-def _format_ai_backend(provider_name: str, ollama_model: str) -> str:
-    if provider_name == "ollama":
-        return f"ollama:{ollama_model}"
+def _format_ai_backend(provider_name: str, model: str, base_url: str) -> str:
+    if provider_name in {"ollama", "openai-compatible", "openai"}:
+        return f"{provider_name}:{model} base={base_url}"
     return provider_name
+
+
+def _llm_base_url(args: argparse.Namespace, config: AppConfig) -> str:
+    if args.ollama_url:
+        return _ollama_v1_url(args.ollama_url)
+    return config.llm_base_url
+
+
+def _ollama_v1_url(url: str) -> str:
+    stripped = url.rstrip("/")
+    if stripped.endswith("/v1"):
+        return stripped
+    return f"{stripped}/v1"
 
 
 def _format_volume(chunk: CapturedChunk) -> str:
@@ -605,6 +648,34 @@ def _print_usage(analysis: SessionAnalysis) -> None:
         parts.append(f"total_duration_seconds={usage.total_duration_seconds:.2f}")
     if parts:
         print("LLM usage: " + " ".join(parts))
+
+
+def _usage_event_values(analysis: SessionAnalysis) -> dict[str, object]:
+    usage = analysis.usage
+    if not usage:
+        return {}
+    values: dict[str, object] = {}
+    if usage.prompt_tokens is not None:
+        values["prompt_tokens"] = usage.prompt_tokens
+    if usage.completion_tokens is not None:
+        values["completion_tokens"] = usage.completion_tokens
+    if usage.total_tokens is not None:
+        values["total_tokens"] = usage.total_tokens
+    if usage.total_duration_seconds is not None:
+        values["duration_seconds"] = f"{usage.total_duration_seconds:.2f}"
+    return values
+
+
+def _print_event(name: str, **fields: object) -> None:
+    parts = ["EVENT", name]
+    for key, value in fields.items():
+        parts.append(f"{key}={_event_value(value)}")
+    print(" ".join(parts))
+
+
+def _event_value(value: object) -> str:
+    text = str(value)
+    return text.replace(" ", "%20")
 
 
 if __name__ == "__main__":

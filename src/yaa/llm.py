@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import os
 from datetime import datetime
 from typing import Protocol
 from urllib import error, request
@@ -31,10 +32,11 @@ class NoopLLMProvider:
         )
 
 
-class OllamaProvider:
-    def __init__(self, base_url: str, model: str) -> None:
+class OpenAICompatibleProvider:
+    def __init__(self, base_url: str, model: str, api_key_env: str = "YAA_LLM_API_KEY") -> None:
         self.base_url = base_url.rstrip("/")
         self.model = model
+        self.api_key_env = api_key_env
 
     def analyze_transcript(
         self,
@@ -51,39 +53,67 @@ class OllamaProvider:
     def _generate(self, prompt: str) -> tuple[str, LLMUsage]:
         payload = {
             "model": self.model,
-            "prompt": prompt,
-            "stream": False,
-            "options": {
-                "temperature": 0.2,
-            },
+            "messages": [
+                {"role": "system", "content": "You analyze observed conversations for private user notes."},
+                {"role": "user", "content": prompt},
+            ],
+            "temperature": 0.2,
         }
         data = json.dumps(payload).encode("utf-8")
+        headers = {"Content-Type": "application/json"}
+        api_key = os.getenv(self.api_key_env, "") if self.api_key_env else ""
+        if api_key:
+            headers["Authorization"] = f"Bearer {api_key}"
         req = request.Request(
-            f"{self.base_url}/api/generate",
+            f"{self.base_url}/chat/completions",
             data=data,
-            headers={"Content-Type": "application/json"},
+            headers=headers,
             method="POST",
         )
         try:
             with request.urlopen(req, timeout=120) as response:
                 body = json.loads(response.read().decode("utf-8"))
         except error.URLError as exc:
-            raise RuntimeError(f"Ollama request failed: {exc}") from exc
+            raise RuntimeError(f"LLM request failed: {exc}") from exc
+        content = _chat_completion_content(body)
+        usage_body = body.get("usage") if isinstance(body, dict) else None
+        usage_body = usage_body if isinstance(usage_body, dict) else {}
         usage = LLMUsage(
-            prompt_tokens=_int_or_none(body.get("prompt_eval_count")),
-            completion_tokens=_int_or_none(body.get("eval_count")),
-            total_tokens=_sum_optional(body.get("prompt_eval_count"), body.get("eval_count")),
-            total_duration_seconds=_duration_seconds(body.get("total_duration")),
+            prompt_tokens=_int_or_none(usage_body.get("prompt_tokens")),
+            completion_tokens=_int_or_none(usage_body.get("completion_tokens")),
+            total_tokens=_int_or_none(usage_body.get("total_tokens")),
         )
-        return str(body.get("response", "")).strip(), usage
+        if usage.total_tokens is None:
+            usage.total_tokens = _sum_optional(usage.prompt_tokens, usage.completion_tokens)
+        return content.strip(), usage
 
 
-def build_llm_provider(provider_name: str, ollama_url: str, ollama_model: str) -> LLMProvider:
+def build_llm_provider(
+    provider_name: str,
+    base_url: str,
+    model: str,
+    api_key_env: str = "YAA_LLM_API_KEY",
+) -> LLMProvider:
     if provider_name == "noop":
         return NoopLLMProvider()
-    if provider_name == "ollama":
-        return OllamaProvider(ollama_url, ollama_model)
+    if provider_name in {"ollama", "openai-compatible", "openai"}:
+        return OpenAICompatibleProvider(base_url, model, api_key_env)
     raise ValueError(f"Unsupported AI backend: {provider_name}")
+
+
+def _chat_completion_content(body: object) -> str:
+    if not isinstance(body, dict):
+        return ""
+    choices = body.get("choices")
+    if not isinstance(choices, list) or not choices:
+        return ""
+    first = choices[0]
+    if not isinstance(first, dict):
+        return ""
+    message = first.get("message")
+    if isinstance(message, dict):
+        return str(message.get("content", ""))
+    return str(first.get("text", ""))
 
 
 def _build_live_analysis_prompt(

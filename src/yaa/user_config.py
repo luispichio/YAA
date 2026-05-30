@@ -28,11 +28,12 @@ class UserConfig:
     stt_device: str = "auto"
     stt_compute_type: str = "auto"
     stt_workers: int = 1
-    target_language: str = "espanol rioplatense"
+    target_language: str = "español latino"
     live_analysis: bool = False
     ai_backend: str = "ollama"
-    ollama_url: str = "http://localhost:11434"
-    ollama_model: str = "gemma4:latest"
+    llm_base_url: str = "http://localhost:11434/v1"
+    llm_model: str = "gemma4:latest"
+    llm_api_key_env: str = "YAA_LLM_API_KEY"
     analysis_interval_seconds: float = 30.0
     analysis_min_new_segments: int = 3
     silence_mean_threshold_db: float = -50.0
@@ -51,8 +52,9 @@ class UserConfig:
             stt_workers=app.stt_workers,
             target_language=app.target_language,
             ai_backend=app.ai_backend,
-            ollama_url=app.ollama_url,
-            ollama_model=app.ollama_model,
+            llm_base_url=app.llm_base_url,
+            llm_model=app.llm_model,
+            llm_api_key_env=app.llm_api_key_env,
             analysis_interval_seconds=app.llm_interval_seconds,
             analysis_min_new_segments=app.llm_min_new_segments,
         )
@@ -73,6 +75,10 @@ class UserConfig:
                 ]
             elif hasattr(config, key):
                 setattr(config, key, value)
+        if "ollama_url" in data and "llm_base_url" not in data:
+            config.llm_base_url = _ollama_v1_url(str(data["ollama_url"]))
+        if "ollama_model" in data and "llm_model" not in data:
+            config.llm_model = str(data["ollama_model"])
         return config
 
     def to_dict(self) -> dict[str, Any]:
@@ -102,3 +108,10 @@ def save_user_config(config: UserConfig) -> Path:
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(config.to_dict(), indent=2, sort_keys=True) + "\n", encoding="utf-8")
     return path
+
+
+def _ollama_v1_url(url: str) -> str:
+    stripped = url.rstrip("/")
+    if stripped.endswith("/v1"):
+        return stripped
+    return f"{stripped}/v1"

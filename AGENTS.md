@@ -29,14 +29,15 @@ El diseno debe contemplar dos tipos de fuente:
 
 ## Defaults Iniciales
 
-- Idioma destino: espanol rioplatense.
+- Idioma destino: español latino.
 - STT: `faster-whisper`.
 - Modelo STT: `small` por defecto, configurable via `YAA_STT_MODEL`.
 - STT device: `auto` por defecto, configurable via `YAA_STT_DEVICE`.
 - STT compute type: `auto` por defecto, configurable via `YAA_STT_COMPUTE_TYPE`.
 - STT workers: `1` por defecto, configurable via `YAA_STT_WORKERS` o `--stt-workers`.
 - Backend IA local: Ollama.
-- Modelo Ollama inicial: `gemma4:latest`, configurable via `YAA_OLLAMA_MODEL` o `--ollama-model`.
+- Backend LLM: OpenAI-compatible, default Ollama en `http://localhost:11434/v1`.
+- Modelo LLM inicial: `gemma4:latest`, configurable via `YAA_LLM_MODEL` o `--ollama-model`.
 - Analisis IA vivo: opt-in via `--live-analysis`, con intervalo configurable via `YAA_LLM_INTERVAL_SECONDS`.
 - Backend externo: configurable, no obligatorio.
 - Salida inicial: terminal y Markdown.
@@ -136,7 +137,7 @@ Mantener interfaces intercambiables para:
 Implementaciones previstas:
 
 - `FasterWhisperProvider` para STT inicial.
-- `OllamaProvider` para modelos locales.
+- `OpenAICompatibleProvider` para Ollama local, OpenAI y servidores compatibles.
 - `ExternalAPIProvider` para APIs externas.
 - `NoopProvider` para depuracion o pruebas.
 
@@ -153,7 +154,7 @@ Para captura por chunks, la transcripcion puede correr concurrentemente. Cada wo
 ## Prompt Base Para Interpretacion
 
 ```text
-Traduci al espanol rioplatense manteniendo intencion, tono y tecnicismos.
+Traduci al español latino manteniendo intencion, tono y tecnicismos.
 No traduzcas palabra por palabra si eso empeora la comprension.
 Mantene nombres propios, comandos, numeros y terminos tecnicos.
 Si el hablante se corrige, refleja la version final.
@@ -226,7 +227,7 @@ Para sources de sistema con sufijo `.monitor`, YAA debe pasar el nombre completo
 
 `yaa listen` captura multiples fuentes en paralelo por chunks, transcribe cada chunk al terminar y reescribe el Markdown de sesion incrementalmente. No es streaming token-a-token; la latencia esperada es `chunk-seconds + tiempo STT`.
 
-Con `--live-analysis`, `yaa listen` manda la transcripcion acumulada a un worker IA separado. Solo debe haber un analisis pendiente a la vez, y la escritura Markdown sigue centralizada. El backend default es Ollama (`YAA_AI_BACKEND=ollama`) y el modelo inicial es `gemma4:latest`.
+Con `--live-analysis`, `yaa listen` manda la transcripcion acumulada a un worker IA separado. Solo debe haber un analisis pendiente a la vez, y la escritura Markdown sigue centralizada. El backend default es OpenAI-compatible apuntando a Ollama (`YAA_AI_BACKEND=ollama`, `YAA_LLM_BASE_URL=http://localhost:11434/v1`) y el modelo inicial es `gemma4:latest`.
 
 Los chunks se comprimen a MP3 por defecto mediante `ffmpeg` despues de grabar un WAV temporal. Usar `--audio-format wav` solo para debugging cuando sea necesario conservar WAV.
 
