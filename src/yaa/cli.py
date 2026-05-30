@@ -44,12 +44,11 @@ def main() -> None:
     ui.add_argument(
         "--source",
         action="append",
-        required=True,
         help="Source mapping as label=pactl_source. Repeat for multiple sources.",
     )
-    ui.add_argument("--chunk-seconds", type=float, default=10, help="Chunk size in seconds")
-    ui.add_argument("--recordings-dir", type=Path, default=Path("recordings"), help="Recorded chunks directory")
-    ui.add_argument("--audio-format", choices=("mp3", "wav"), default="mp3", help="Stored chunk audio format")
+    ui.add_argument("--chunk-seconds", type=float, help="Chunk size in seconds")
+    ui.add_argument("--recordings-dir", type=Path, help="Recorded chunks directory")
+    ui.add_argument("--audio-format", choices=("mp3", "wav"), help="Stored chunk audio format")
     ui.add_argument("--sessions-dir", type=Path, help="Markdown sessions directory")
     ui.add_argument("--stt-backend", help="STT backend. Default: YAA_STT_BACKEND or faster-whisper")
     ui.add_argument("--stt-model", help="STT model. Default: YAA_STT_MODEL or small")
@@ -63,9 +62,9 @@ def main() -> None:
     ui.add_argument("--ollama-model", help="Ollama model. Default: YAA_OLLAMA_MODEL or gemma4:latest")
     ui.add_argument("--analysis-interval-seconds", type=float, help="Minimum seconds between live analyses")
     ui.add_argument("--analysis-min-new-segments", type=int, help="Minimum new transcript segments before live analysis")
-    ui.add_argument("--silence-mean-threshold-db", type=float, default=-50.0, help="Mean volume threshold below which chunks are considered silent")
-    ui.add_argument("--silence-peak-threshold-db", type=float, default=-35.0, help="Peak volume threshold below which chunks are considered silent")
-    ui.add_argument("--max-silent-chunks", type=int, default=0, help="Stop after all sources have this many consecutive silent chunks. 0 disables auto-stop")
+    ui.add_argument("--silence-mean-threshold-db", type=float, help="Mean volume threshold below which chunks are considered silent")
+    ui.add_argument("--silence-peak-threshold-db", type=float, help="Peak volume threshold below which chunks are considered silent")
+    ui.add_argument("--max-silent-chunks", type=int, help="Stop after all sources have this many consecutive silent chunks. 0 disables auto-stop")
 
     record = subparsers.add_parser("record", help="Record one pactl source to an audio file")
     record.add_argument("--source", required=True, help="PulseAudio-compatible source name from 'yaa sources'")

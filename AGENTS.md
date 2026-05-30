@@ -41,6 +41,7 @@ El diseno debe contemplar dos tipos de fuente:
 - Backend externo: configurable, no obligatorio.
 - Salida inicial: terminal y Markdown.
 - UI minima: `yaa ui` con Tkinter, usando el pipeline de `yaa listen` como proceso hijo.
+- Configuracion persistida de UI: `$XDG_CONFIG_HOME/yaa/config.json` o `~/.config/yaa/config.json`.
 - Latencia: no critica para la primera POC.
 
 ## Principios De Implementacion

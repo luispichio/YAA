@@ -385,6 +385,14 @@ yaa listen \
 
 YAA incluye una UI minima con Tkinter para iniciar, detener y crear sesiones nuevas usando el mismo pipeline de `listen`.
 
+La UI persiste configuracion en `$XDG_CONFIG_HOME/yaa/config.json` o `~/.config/yaa/config.json` si `XDG_CONFIG_HOME` no esta definido. La seleccion de fuentes, modelos, directorios, umbrales de silencio y parametros de analisis quedan guardados entre ejecuciones.
+
+```bash
+yaa ui
+```
+
+Tambien se pueden pasar fuentes iniciales por CLI; tienen prioridad sobre la configuracion guardada:
+
 ```bash
 yaa ui \
   --source mic=alsa_input.usb-Logitech_G_series_G435_Wireless_Gaming_Headset_202105190004-00.mono-fallback \
@@ -395,7 +403,9 @@ yaa ui \
   --ollama-model gemma4:latest
 ```
 
-La UI muestra transcripcion, secciones IA, Markdown completo, logs del proceso y metricas basicas. Si Ollama devuelve uso de tokens, se muestra en metadata del Markdown y en la barra superior de la UI.
+La pantalla principal permite seleccionar multiples dispositivos de captura, refrescar la lista de sources, iniciar/detener sesiones y ver estados de captura, STT, IA, ultimo chunk, Markdown, logs y metricas basicas. El boton `Settings` abre un dialogo para editar la configuracion persistida.
+
+Si Ollama devuelve uso de tokens, se muestra en metadata del Markdown y en la barra superior de la UI.
 
 ### Estado de captura
 
