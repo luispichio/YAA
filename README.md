@@ -395,7 +395,7 @@ yaa listen \
 
 ### UI minima
 
-YAA incluye una UI minima con Tkinter para iniciar, detener y crear sesiones nuevas usando el mismo pipeline de `listen`.
+YAA incluye una UI minima con CustomTkinter para iniciar, detener y crear sesiones nuevas usando el mismo pipeline de `listen`. Usa modo oscuro por defecto y permite cambiar apariencia/tema desde `Settings`.
 
 La UI persiste configuracion en `$XDG_CONFIG_HOME/yaa/config.json` o `~/.config/yaa/config.json` si `XDG_CONFIG_HOME` no esta definido. La seleccion de fuentes, modelos, directorios, umbrales de silencio y parametros de analisis quedan guardados entre ejecuciones.
 
@@ -415,7 +415,7 @@ yaa ui \
   --ollama-model gemma4:latest
 ```
 
-La pantalla principal permite seleccionar multiples dispositivos de captura, refrescar la lista de sources, iniciar/detener sesiones y ver estados de captura, STT, IA, ultimo chunk, Markdown, logs y metricas basicas. El boton `Settings` abre un dialogo para editar la configuracion persistida.
+La pantalla principal permite seleccionar multiples dispositivos de captura, refrescar la lista de sources, iniciar/detener sesiones y ver estados de captura, STT, IA, ultimo chunk, Markdown, logs y metricas basicas. El boton `Settings` abre un dialogo para editar la configuracion persistida, incluyendo modo de apariencia (`dark`, `light`, `system`) y tema de color.
 
 Si Ollama devuelve uso de tokens, se muestra en metadata del Markdown y en la barra superior de la UI.
 

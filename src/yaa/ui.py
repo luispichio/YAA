@@ -10,25 +10,9 @@ import threading
 from dataclasses import replace
 from datetime import datetime
 from pathlib import Path
-from tkinter import (
-    BOTH,
-    END,
-    LEFT,
-    RIGHT,
-    X,
-    BooleanVar,
-    Button,
-    Checkbutton,
-    Entry,
-    Frame,
-    Label,
-    StringVar,
-    Text,
-    Tk,
-    Toplevel,
-    messagebox,
-    ttk,
-)
+from tkinter import BOTH, END, LEFT, RIGHT, X, BooleanVar, StringVar, messagebox
+
+import customtkinter as ctk
 
 from yaa.audio_capture import PactlSource, list_pactl_sources
 from yaa.config import AppConfig
@@ -41,16 +25,16 @@ def run_ui(args: argparse.Namespace) -> None:
 
 
 class SourceRow:
-    def __init__(self, parent: Frame, source_names: list[str], selection: SourceSelection) -> None:
-        self.frame = Frame(parent)
+    def __init__(self, parent: ctk.CTkFrame, source_names: list[str], selection: SourceSelection) -> None:
+        self.frame = ctk.CTkFrame(parent, fg_color="transparent")
         self.frame.pack(fill=X, pady=2)
         self.enabled_var = BooleanVar(value=selection.enabled)
         self.label_var = StringVar(value=selection.label)
         self.source_var = StringVar(value=selection.name)
 
-        Checkbutton(self.frame, variable=self.enabled_var).pack(side=LEFT)
-        Entry(self.frame, textvariable=self.label_var, width=10).pack(side=LEFT, padx=(4, 6))
-        self.combo = ttk.Combobox(self.frame, textvariable=self.source_var, values=source_names, width=88)
+        ctk.CTkCheckBox(self.frame, text="", variable=self.enabled_var, width=28).pack(side=LEFT)
+        ctk.CTkEntry(self.frame, textvariable=self.label_var, width=110).pack(side=LEFT, padx=(4, 8))
+        self.combo = ctk.CTkComboBox(self.frame, variable=self.source_var, values=source_names, width=780)
         self.combo.pack(side=LEFT, fill=X, expand=True)
 
     def destroy(self) -> None:
@@ -72,6 +56,8 @@ class YaaTkApp:
         self.args = args
         self.env_config = AppConfig.from_env()
         self.user_config = _config_from_args(load_user_config(), args)
+        ctk.set_appearance_mode(self.user_config.appearance_mode)
+        ctk.set_default_color_theme(self.user_config.color_theme)
         self.sessions_dir = Path(self.user_config.sessions_dir)
         self.process: subprocess.Popen[str] | None = None
         self.output_queue: queue.Queue[str] = queue.Queue()
@@ -96,7 +82,7 @@ class YaaTkApp:
             "segments": 0,
         }
 
-        self.root = Tk()
+        self.root = ctk.CTk()
         self.root.title("YAA")
         self.root.geometry("1180x820")
         self.root.protocol("WM_DELETE_WINDOW", self._on_close)
@@ -119,54 +105,48 @@ class YaaTkApp:
         self.root.mainloop()
 
     def _build_layout(self) -> None:
-        toolbar = Frame(self.root)
-        toolbar.pack(fill=X, padx=8, pady=8)
+        toolbar = ctk.CTkFrame(self.root, corner_radius=12)
+        toolbar.pack(fill=X, padx=12, pady=12)
 
-        self.start_button = Button(toolbar, text="Start Session", command=self._start_session)
-        self.start_button.pack(side=LEFT, padx=(0, 6))
-        self.stop_button = Button(toolbar, text="Stop", command=self._stop_session, state="disabled")
-        self.stop_button.pack(side=LEFT, padx=(0, 6))
-        self.new_button = Button(toolbar, text="New Session", command=self._new_session)
-        self.new_button.pack(side=LEFT, padx=(0, 6))
-        Button(toolbar, text="Settings", command=self._open_settings).pack(side=LEFT, padx=(0, 6))
-        Button(toolbar, text="Save Config", command=self._save_current_config).pack(side=LEFT, padx=(0, 12))
+        self.start_button = ctk.CTkButton(toolbar, text="Start Session", command=self._start_session)
+        self.start_button.pack(side=LEFT, padx=(8, 6), pady=8)
+        self.stop_button = ctk.CTkButton(toolbar, text="Stop", command=self._stop_session, state="disabled")
+        self.stop_button.pack(side=LEFT, padx=(0, 6), pady=8)
+        self.new_button = ctk.CTkButton(toolbar, text="New Session", command=self._new_session)
+        self.new_button.pack(side=LEFT, padx=(0, 6), pady=8)
+        ctk.CTkButton(toolbar, text="Settings", command=self._open_settings).pack(side=LEFT, padx=(0, 6), pady=8)
+        ctk.CTkButton(toolbar, text="Save Config", command=self._save_current_config).pack(side=LEFT, padx=(0, 12), pady=8)
 
-        Label(toolbar, textvariable=self.status_var).pack(side=LEFT, padx=(0, 12))
-        Label(toolbar, textvariable=self.tokens_var).pack(side=RIGHT)
+        ctk.CTkLabel(toolbar, textvariable=self.status_var).pack(side=LEFT, padx=(0, 12))
+        ctk.CTkLabel(toolbar, textvariable=self.tokens_var).pack(side=RIGHT, padx=8)
 
-        sources_panel = Frame(self.root)
-        sources_panel.pack(fill=X, padx=8, pady=(0, 8))
-        source_header = Frame(sources_panel)
-        source_header.pack(fill=X)
-        Label(source_header, text="Capture sources").pack(side=LEFT)
-        Button(source_header, text="Refresh Sources", command=self._refresh_sources).pack(side=RIGHT, padx=(6, 0))
-        Button(source_header, text="Remove Last", command=self._remove_source_row).pack(side=RIGHT, padx=(6, 0))
-        Button(source_header, text="Add Source", command=self._add_empty_source_row).pack(side=RIGHT)
-        self.sources_frame = Frame(sources_panel)
-        self.sources_frame.pack(fill=X, pady=(4, 0))
+        sources_panel = ctk.CTkFrame(self.root, corner_radius=12)
+        sources_panel.pack(fill=X, padx=12, pady=(0, 10))
+        source_header = ctk.CTkFrame(sources_panel, fg_color="transparent")
+        source_header.pack(fill=X, padx=10, pady=(10, 4))
+        ctk.CTkLabel(source_header, text="Capture sources", font=ctk.CTkFont(weight="bold")).pack(side=LEFT)
+        ctk.CTkButton(source_header, text="Refresh Sources", command=self._refresh_sources).pack(side=RIGHT, padx=(6, 0))
+        ctk.CTkButton(source_header, text="Remove Last", command=self._remove_source_row).pack(side=RIGHT, padx=(6, 0))
+        ctk.CTkButton(source_header, text="Add Source", command=self._add_empty_source_row).pack(side=RIGHT)
+        self.sources_frame = ctk.CTkFrame(sources_panel, fg_color="transparent")
+        self.sources_frame.pack(fill=X, padx=10, pady=(4, 10))
 
-        metrics = Frame(self.root)
-        metrics.pack(fill=X, padx=8, pady=(0, 8))
-        Label(metrics, textvariable=self.capture_var).pack(side=LEFT, padx=(0, 16))
-        Label(metrics, textvariable=self.stt_var).pack(side=LEFT, padx=(0, 16))
-        Label(metrics, textvariable=self.ai_var).pack(side=LEFT, padx=(0, 16))
-        Label(metrics, textvariable=self.chunk_var).pack(side=LEFT, padx=(0, 16))
+        metrics = ctk.CTkFrame(self.root, corner_radius=12)
+        metrics.pack(fill=X, padx=12, pady=(0, 10))
+        for var in (self.capture_var, self.stt_var, self.ai_var, self.chunk_var):
+            ctk.CTkLabel(metrics, textvariable=var).pack(side=LEFT, padx=(12, 16), pady=8)
 
-        paths = Frame(self.root)
-        paths.pack(fill=X, padx=8, pady=(0, 8))
-        Label(paths, textvariable=self.session_var).pack(side=LEFT, padx=(0, 16))
-        Label(paths, textvariable=self.config_var).pack(side=LEFT)
+        paths = ctk.CTkFrame(self.root, fg_color="transparent")
+        paths.pack(fill=X, padx=12, pady=(0, 8))
+        ctk.CTkLabel(paths, textvariable=self.session_var).pack(side=LEFT, padx=(0, 16))
+        ctk.CTkLabel(paths, textvariable=self.config_var).pack(side=LEFT)
 
-        notebook = ttk.Notebook(self.root)
-        notebook.pack(fill=BOTH, expand=True, padx=8, pady=(0, 8))
-        transcript_frame = Frame(notebook)
-        analysis_frame = Frame(notebook)
-        markdown_frame = Frame(notebook)
-        logs_frame = Frame(notebook)
-        notebook.add(transcript_frame, text="Transcript")
-        notebook.add(analysis_frame, text="AI")
-        notebook.add(markdown_frame, text="Markdown")
-        notebook.add(logs_frame, text="Logs")
+        tabs = ctk.CTkTabview(self.root, corner_radius=12)
+        tabs.pack(fill=BOTH, expand=True, padx=12, pady=(0, 12))
+        transcript_frame = tabs.add("Transcript")
+        analysis_frame = tabs.add("AI")
+        markdown_frame = tabs.add("Markdown")
+        logs_frame = tabs.add("Logs")
         self.transcript_text = _text_widget(transcript_frame)
         self.analysis_text = _text_widget(analysis_frame)
         self.markdown_text = _text_widget(markdown_frame)
@@ -459,6 +439,7 @@ class YaaTkApp:
 
     def _on_settings_saved(self, config: UserConfig) -> None:
         self.user_config = config
+        ctk.set_appearance_mode(config.appearance_mode)
         self.sessions_dir = Path(config.sessions_dir)
         self._save_current_config(show_message=False)
         self.status_var.set("Session: settings saved, restart session to apply")
@@ -467,11 +448,11 @@ class YaaTkApp:
         self.log_text.insert(END, line + "\n")
         self.log_text.see(END)
 
-    def _replace_text(self, widget: Text, value: str) -> None:
+    def _replace_text(self, widget: ctk.CTkTextbox, value: str) -> None:
         widget.delete("1.0", END)
         widget.insert("1.0", value)
 
-    def _update_text(self, widget: Text, value: str, append_preferred: bool = False, previous: str = "") -> None:
+    def _update_text(self, widget: ctk.CTkTextbox, value: str, append_preferred: bool = False, previous: str = "") -> None:
         at_bottom = widget.yview()[1] > 0.98
         top = widget.yview()[0]
         if append_preferred and previous and value.startswith(previous):
@@ -495,11 +476,13 @@ class SettingsDialog:
     STT_DEVICES = ("auto", "cpu", "cuda")
     STT_COMPUTE_TYPES = ("auto", "int8", "float16", "float32")
     AI_BACKENDS = ("ollama", "openai-compatible", "openai", "noop")
+    APPEARANCE_MODES = ("dark", "light", "system")
+    COLOR_THEMES = ("blue", "green", "dark-blue")
 
-    def __init__(self, root: Tk, config: UserConfig, on_save: object) -> None:
+    def __init__(self, root: ctk.CTk, config: UserConfig, on_save: object) -> None:
         self.config = replace(config)
         self.on_save = on_save
-        self.window = Toplevel(root)
+        self.window = ctk.CTkToplevel(root)
         self.window.title("YAA Settings")
         self.window.geometry("760x760")
         self.window.minsize(680, 620)
@@ -507,8 +490,14 @@ class SettingsDialog:
         self._build()
 
     def _build(self) -> None:
-        body = Frame(self.window)
-        body.pack(fill=BOTH, expand=True, padx=12, pady=(12, 8))
+        self.window.grid_rowconfigure(0, weight=1)
+        self.window.grid_rowconfigure(1, weight=0)
+        self.window.grid_columnconfigure(0, weight=1)
+
+        body = ctk.CTkScrollableFrame(self.window, corner_radius=12)
+        body.grid(row=0, column=0, sticky="nsew", padx=12, pady=(12, 8))
+        self._add_combo(body, "appearance_mode", "Appearance mode", self.APPEARANCE_MODES)
+        self._add_combo(body, "color_theme", "Color theme", self.COLOR_THEMES)
         self._add_entry(body, "target_language", "Target language")
         self._add_entry(body, "sessions_dir", "Sessions dir")
         self._add_entry(body, "recordings_dir", "Recordings dir")
@@ -531,50 +520,48 @@ class SettingsDialog:
         self._add_numeric(body, "silence_peak_threshold_db", "Silence peak threshold dB")
         self._add_numeric(body, "max_silent_chunks", "Max silent chunks")
 
-        live_row = Frame(body)
+        live_row = ctk.CTkFrame(body, fg_color="transparent")
         live_row.pack(fill=X, pady=8)
         live_var = BooleanVar(value=self.config.live_analysis)
         self.vars["live_analysis"] = live_var
-        Checkbutton(live_row, text="Live analysis", variable=live_var).pack(side=LEFT)
+        ctk.CTkCheckBox(live_row, text="Live analysis", variable=live_var).pack(side=LEFT, padx=8)
 
-        buttons = Frame(self.window)
-        buttons.pack(fill=X, padx=12, pady=(0, 12))
-        Button(buttons, text="Cancel", command=self.window.destroy).pack(side=RIGHT, padx=(6, 0))
-        Button(buttons, text="Save", command=self._save).pack(side=RIGHT)
+        buttons = ctk.CTkFrame(self.window, fg_color="transparent")
+        buttons.grid(row=1, column=0, sticky="ew", padx=12, pady=(0, 12))
+        ctk.CTkButton(buttons, text="Cancel", command=self.window.destroy).pack(side=RIGHT, padx=(6, 0))
+        ctk.CTkButton(buttons, text="Save", command=self._save).pack(side=RIGHT)
 
-    def _add_entry(self, parent: Frame, key: str, label: str) -> None:
-        row = Frame(parent)
-        row.pack(fill=X, pady=3)
-        Label(row, text=label, width=30, anchor="w").pack(side=LEFT)
+    def _add_entry(self, parent: ctk.CTkFrame, key: str, label: str) -> None:
+        row = ctk.CTkFrame(parent, fg_color="transparent")
+        row.pack(fill=X, pady=2)
+        ctk.CTkLabel(row, text=label, width=210, anchor="w").pack(side=LEFT, padx=(8, 6))
         var = StringVar(value=str(getattr(self.config, key)))
         self.vars[key] = var
-        Entry(row, textvariable=var).pack(side=LEFT, fill=X, expand=True)
+        ctk.CTkEntry(row, textvariable=var).pack(side=LEFT, fill=X, expand=True, padx=(0, 8))
 
-    def _add_numeric(self, parent: Frame, key: str, label: str) -> None:
-        row = Frame(parent)
-        row.pack(fill=X, pady=3)
-        Label(row, text=label, width=30, anchor="w").pack(side=LEFT)
+    def _add_numeric(self, parent: ctk.CTkFrame, key: str, label: str) -> None:
+        row = ctk.CTkFrame(parent, fg_color="transparent")
+        row.pack(fill=X, pady=2)
+        ctk.CTkLabel(row, text=label, width=210, anchor="w").pack(side=LEFT, padx=(8, 6))
         var = StringVar(value=str(getattr(self.config, key)))
         self.vars[key] = var
-        Entry(row, textvariable=var, width=16).pack(side=LEFT)
+        ctk.CTkEntry(row, textvariable=var, width=140).pack(side=LEFT)
 
     def _add_combo(
         self,
-        parent: Frame,
+        parent: ctk.CTkFrame,
         key: str,
         label: str,
         values: tuple[str, ...],
         on_change: object | None = None,
-    ) -> ttk.Combobox:
-        row = Frame(parent)
-        row.pack(fill=X, pady=3)
-        Label(row, text=label, width=30, anchor="w").pack(side=LEFT)
+    ) -> ctk.CTkComboBox:
+        row = ctk.CTkFrame(parent, fg_color="transparent")
+        row.pack(fill=X, pady=2)
+        ctk.CTkLabel(row, text=label, width=210, anchor="w").pack(side=LEFT, padx=(8, 6))
         var = StringVar(value=str(getattr(self.config, key)))
         self.vars[key] = var
-        combo = ttk.Combobox(row, textvariable=var, values=values, state="readonly")
-        combo.pack(side=LEFT, fill=X, expand=True)
-        if on_change:
-            combo.bind("<<ComboboxSelected>>", lambda _event: on_change())
+        combo = ctk.CTkComboBox(row, variable=var, values=values, command=lambda _value: on_change() if on_change else None)
+        combo.pack(side=LEFT, fill=X, expand=True, padx=(0, 8))
         return combo
 
     def _on_stt_backend_changed(self) -> None:
@@ -591,6 +578,8 @@ class SettingsDialog:
     def _save(self) -> None:
         try:
             self.config.chunk_seconds = self._float_value("chunk_seconds", minimum=0.001)
+            self.config.appearance_mode = self._choice_value("appearance_mode", self.APPEARANCE_MODES)
+            self.config.color_theme = self._choice_value("color_theme", self.COLOR_THEMES)
             self.config.audio_format = self._choice_value("audio_format", self.AUDIO_FORMATS)
             self.config.sessions_dir = self._value("sessions_dir")
             self.config.recordings_dir = self._value("recordings_dir")
@@ -719,9 +708,9 @@ def _default_source_rows(sources: list[PactlSource]) -> list[SourceSelection]:
     return rows
 
 
-def _text_widget(parent: Frame) -> Text:
-    widget = Text(parent, wrap="word", font=("DejaVu Sans Mono", 10))
-    widget.pack(fill=BOTH, expand=True)
+def _text_widget(parent: ctk.CTkFrame) -> ctk.CTkTextbox:
+    widget = ctk.CTkTextbox(parent, wrap="word", font=("DejaVu Sans Mono", 12), corner_radius=10)
+    widget.pack(fill=BOTH, expand=True, padx=8, pady=8)
     return widget
 
 

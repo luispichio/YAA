@@ -39,6 +39,8 @@ class UserConfig:
     silence_mean_threshold_db: float = -50.0
     silence_peak_threshold_db: float = -35.0
     max_silent_chunks: int = 0
+    appearance_mode: str = "dark"
+    color_theme: str = "blue"
 
     @classmethod
     def defaults(cls) -> "UserConfig":
