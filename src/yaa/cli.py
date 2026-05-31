@@ -16,8 +16,9 @@ from yaa.audio_capture import (
     list_pactl_sources,
 )
 from yaa.config import AppConfig
-from yaa.domain import AudioSource, Session, SessionAnalysis, TranscriptSegment
-from yaa.llm import build_llm_provider
+from yaa.domain import AudioChunkRecord, AudioSource, Session, SessionAnalysis, SessionEvent, TranscriptSegment
+from yaa.llm import build_llm_provider, merge_analysis
+from yaa.session_store import SessionWriters
 from yaa.session_writer import MarkdownSessionWriter
 from yaa.stt import build_stt_provider
 
@@ -62,6 +63,7 @@ def main() -> None:
     ui.add_argument("--ollama-model", help="Ollama model. Default: YAA_OLLAMA_MODEL or gemma4:latest")
     ui.add_argument("--analysis-interval-seconds", type=float, help="Minimum seconds between live analyses")
     ui.add_argument("--analysis-min-new-segments", type=int, help="Minimum new transcript segments before live analysis")
+    ui.add_argument("--transcript-join-gap-seconds", type=float, help="Maximum gap for joining transcript segments")
     ui.add_argument("--silence-mean-threshold-db", type=float, help="Mean volume threshold below which chunks are considered silent")
     ui.add_argument("--silence-peak-threshold-db", type=float, help="Peak volume threshold below which chunks are considered silent")
     ui.add_argument("--max-silent-chunks", type=int, help="Stop after all sources have this many consecutive silent chunks. 0 disables auto-stop")
@@ -108,6 +110,11 @@ def main() -> None:
         "--analysis-min-new-segments",
         type=int,
         help="Minimum new transcript segments before live analysis. Default: YAA_LLM_MIN_NEW_SEGMENTS or 3",
+    )
+    listen.add_argument(
+        "--transcript-join-gap-seconds",
+        type=float,
+        help="Maximum gap for joining transcript segments. Default: YAA_TRANSCRIPT_JOIN_GAP_SECONDS or 5",
     )
 
     args = parser.parse_args()
@@ -221,13 +228,20 @@ def _run_listen(args: argparse.Namespace) -> None:
         raise SystemExit("--analysis-interval-seconds must be >= 0")
     if analysis_min_new_segments < 1:
         raise SystemExit("--analysis-min-new-segments must be >= 1")
+    transcript_join_gap_seconds = (
+        args.transcript_join_gap_seconds
+        if args.transcript_join_gap_seconds is not None
+        else config.transcript_join_gap_seconds
+    )
+    if transcript_join_gap_seconds < 0:
+        raise SystemExit("--transcript-join-gap-seconds must be >= 0")
     target_language = args.target_language or config.target_language
     sessions_dir = args.sessions_dir or config.sessions_dir
     session_id = args.session_id or datetime.now().strftime("%Y%m%d-%H%M%S")
     recordings_dir = args.recordings_dir / session_id
     session_started_at = datetime.now()
 
-    writer = MarkdownSessionWriter(sessions_dir)
+    writer = SessionWriters(sessions_dir)
     session = Session(
         id=session_id,
         created_at=session_started_at,
@@ -239,7 +253,8 @@ def _run_listen(args: argparse.Namespace) -> None:
             for label, source in mappings.items()
         ],
     )
-    output_path = writer.write(session)
+    _add_session_event(session, "session_started", sources=len(mappings))
+    _, output_path = writer.write(session)
     print(f"Session started: {output_path}")
     _print_event("session_started", path=str(output_path), sources=len(mappings))
     print("Press Ctrl+C to stop.")
@@ -285,6 +300,16 @@ def _run_listen(args: argparse.Namespace) -> None:
                     raise item
                 elif isinstance(item, CapturedChunk):
                     session.audio_files.append(item.path)
+                    session.chunks.append(_chunk_record(item, "queued" if item.has_audio else "skipped_silent"))
+                    _add_session_event(
+                        session,
+                        "chunk_recorded",
+                        label=item.label,
+                        index=item.chunk_index,
+                        has_audio=item.has_audio,
+                        mean_volume_db=item.mean_volume_db,
+                        max_volume_db=item.max_volume_db,
+                    )
                     if item.has_audio:
                         silent_counts[item.label] = 0
                         future = stt_executor.submit(
@@ -296,6 +321,7 @@ def _run_listen(args: argparse.Namespace) -> None:
                             stt_compute_type,
                         )
                         pending_transcriptions.add(future)
+                        _add_session_event(session, "stt_queued", pending=len(pending_transcriptions))
                         _print_event(
                             "chunk_recorded",
                             label=item.label,
@@ -312,6 +338,7 @@ def _run_listen(args: argparse.Namespace) -> None:
                         )
                     else:
                         silent_counts[item.label] += 1
+                        _add_session_event(session, "stt_skipped_silent", label=item.label, silent=silent_counts[item.label])
                         _print_event(
                             "chunk_recorded",
                             label=item.label,
@@ -328,13 +355,16 @@ def _run_listen(args: argparse.Namespace) -> None:
                         if _should_stop_for_silence(silent_counts, args.max_silent_chunks):
                             if not stop_event.is_set():
                                 print(f"Stopping after {args.max_silent_chunks} consecutive silent chunks on all sources")
+                                _add_session_event(session, "session_stopping", reason="max_silent_chunks")
                                 stop_event.set()
+                    writer.write(session)
 
                 _drain_completed_transcriptions(
                     pending_transcriptions,
                     session,
                     session_started_at,
                     writer,
+                    transcript_join_gap_seconds,
                 )
                 pending_analysis = _drain_completed_analysis(pending_analysis, session, writer)
                 if args.live_analysis:
@@ -353,9 +383,16 @@ def _run_listen(args: argparse.Namespace) -> None:
                     )
         except KeyboardInterrupt:
             print("Stopping capture...")
+            _add_session_event(session, "session_stopping", reason="keyboard_interrupt")
             _print_event("session_stopping")
             stop_event.set()
-            _drain_remaining_transcriptions(pending_transcriptions, session, session_started_at, writer)
+            _drain_remaining_transcriptions(
+                pending_transcriptions,
+                session,
+                session_started_at,
+                writer,
+                transcript_join_gap_seconds,
+            )
             _drain_remaining_analysis(pending_analysis, session, writer)
 
 
@@ -428,26 +465,35 @@ def _drain_completed_transcriptions(
     pending: set[Future[TranscriptionResult]],
     session: Session,
     session_started_at: datetime,
-    writer: MarkdownSessionWriter,
+    writer: SessionWriters,
+    transcript_join_gap_seconds: float,
 ) -> None:
     done = {future for future in pending if future.done()}
     for future in done:
         pending.remove(future)
-        _apply_transcription_result(future.result(), session, session_started_at, writer, len(pending))
+        _apply_transcription_result(future.result(), session, session_started_at, writer, len(pending), transcript_join_gap_seconds)
 
 
 def _drain_remaining_transcriptions(
     pending: set[Future[TranscriptionResult]],
     session: Session,
     session_started_at: datetime,
-    writer: MarkdownSessionWriter,
+    writer: SessionWriters,
+    transcript_join_gap_seconds: float,
 ) -> None:
     while pending:
         done, pending_waiting = wait(pending, return_when=FIRST_COMPLETED)
         pending.clear()
         pending.update(pending_waiting)
         for future in done:
-            _apply_transcription_result(future.result(), session, session_started_at, writer, len(pending))
+            _apply_transcription_result(
+                future.result(),
+                session,
+                session_started_at,
+                writer,
+                len(pending),
+                transcript_join_gap_seconds,
+            )
 
 
 def _maybe_queue_live_analysis(
@@ -485,6 +531,7 @@ def _maybe_queue_live_analysis(
         llm_api_key_env,
     )
     print(f"Queued live analysis for {current_count} transcript segments")
+    _add_session_event(session, "analysis_queued", segment_count=current_count)
     _print_event("analysis_queued", segment_count=current_count)
     return future, current_count, now
 
@@ -492,7 +539,7 @@ def _maybe_queue_live_analysis(
 def _drain_completed_analysis(
     pending: Future[AnalysisResult] | None,
     session: Session,
-    writer: MarkdownSessionWriter,
+    writer: SessionWriters,
 ) -> Future[AnalysisResult] | None:
     if pending is None or not pending.done():
         return pending
@@ -501,18 +548,19 @@ def _drain_completed_analysis(
     except Exception as exc:
         print(f"Live analysis failed: {exc}")
         return None
-    session.analysis = result.analysis
-    output_path = writer.write(session)
+    session.analysis = merge_analysis(session.analysis, result.analysis)
+    _add_session_event(session, "analysis_done", segment_count=result.segment_count)
+    _, output_path = writer.write(session)
     print(f"Updated live analysis for {result.segment_count} segments -> {output_path}")
-    _print_usage(result.analysis)
-    _print_event("analysis_done", segment_count=result.segment_count, **_usage_event_values(result.analysis))
+    _print_usage(session.analysis)
+    _print_event("analysis_done", segment_count=result.segment_count, **_usage_event_values(session.analysis))
     return None
 
 
 def _drain_remaining_analysis(
     pending: Future[AnalysisResult] | None,
     session: Session,
-    writer: MarkdownSessionWriter,
+    writer: SessionWriters,
 ) -> None:
     if pending is None:
         return
@@ -521,11 +569,12 @@ def _drain_remaining_analysis(
     except Exception as exc:
         print(f"Live analysis failed: {exc}")
         return
-    session.analysis = result.analysis
-    output_path = writer.write(session)
+    session.analysis = merge_analysis(session.analysis, result.analysis)
+    _add_session_event(session, "analysis_done", segment_count=result.segment_count)
+    _, output_path = writer.write(session)
     print(f"Updated live analysis for {result.segment_count} segments -> {output_path}")
-    _print_usage(result.analysis)
-    _print_event("analysis_done", segment_count=result.segment_count, **_usage_event_values(result.analysis))
+    _print_usage(session.analysis)
+    _print_event("analysis_done", segment_count=result.segment_count, **_usage_event_values(session.analysis))
 
 
 def _analyze_transcript(
@@ -546,12 +595,22 @@ def _apply_transcription_result(
     result: TranscriptionResult,
     session: Session,
     session_started_at: datetime,
-    writer: MarkdownSessionWriter,
+    writer: SessionWriters,
     pending_count: int,
+    transcript_join_gap_seconds: float,
 ) -> None:
     session.transcript.extend(_offset_segments(result.segments, result.chunk, session_started_at))
     session.transcript.sort(key=lambda segment: (segment.start_seconds, segment.source))
-    output_path = writer.write(session)
+    session.transcript = _join_transcript_segments(session.transcript, transcript_join_gap_seconds)
+    _update_chunk_status(session, result.chunk, "done", len(result.segments))
+    _add_session_event(
+        session,
+        "stt_done",
+        pending=pending_count,
+        segments=len(result.segments),
+        transcript_segments=len(session.transcript),
+    )
+    _, output_path = writer.write(session)
     _print_event("stt_done", pending=pending_count, segments=len(result.segments), transcript_segments=len(session.transcript))
     print(f"Transcribed {result.chunk.path.name} -> {output_path} (pending={pending_count})")
 
@@ -588,6 +647,75 @@ def _offset_segments(
         )
         for segment in segments
     ]
+
+
+def _join_transcript_segments(segments: list[TranscriptSegment], max_gap_seconds: float) -> list[TranscriptSegment]:
+    joined: list[TranscriptSegment] = []
+    for segment in segments:
+        text = segment.text.strip()
+        if not text:
+            continue
+        clean_segment = TranscriptSegment(
+            start_seconds=segment.start_seconds,
+            end_seconds=segment.end_seconds,
+            text=text,
+            source=segment.source,
+            language=segment.language,
+        )
+        if not joined or not _can_join_transcript_segments(joined[-1], clean_segment, max_gap_seconds):
+            joined.append(clean_segment)
+            continue
+        previous = joined[-1]
+        joined[-1] = TranscriptSegment(
+            start_seconds=previous.start_seconds,
+            end_seconds=max(previous.end_seconds, clean_segment.end_seconds),
+            text=f"{previous.text.rstrip()} {clean_segment.text}",
+            source=previous.source,
+            language=previous.language,
+        )
+    return joined
+
+
+def _can_join_transcript_segments(previous: TranscriptSegment, current: TranscriptSegment, max_gap_seconds: float) -> bool:
+    if previous.source != current.source:
+        return False
+    if previous.language != current.language:
+        return False
+    if previous.text.rstrip().endswith("."):
+        return False
+    return current.start_seconds - previous.end_seconds <= max_gap_seconds
+
+
+def _chunk_record(chunk: CapturedChunk, stt_status: str) -> AudioChunkRecord:
+    return AudioChunkRecord(
+        label=chunk.label,
+        source=chunk.source,
+        path=chunk.path,
+        chunk_index=chunk.chunk_index,
+        started_at=chunk.started_at,
+        ended_at=chunk.ended_at,
+        mean_volume_db=chunk.mean_volume_db,
+        max_volume_db=chunk.max_volume_db,
+        has_audio=chunk.has_audio,
+        stt_status=stt_status,
+    )
+
+
+def _update_chunk_status(
+    session: Session,
+    chunk: CapturedChunk,
+    stt_status: str,
+    transcript_segment_count: int,
+) -> None:
+    for record in session.chunks:
+        if record.label == chunk.label and record.chunk_index == chunk.chunk_index:
+            record.stt_status = stt_status
+            record.transcript_segment_count = transcript_segment_count
+            return
+
+
+def _add_session_event(session: Session, event_type: str, **data: object) -> None:
+    session.events.append(SessionEvent(type=event_type, at=datetime.now(), data=dict(data)))
 
 
 def _format_stt_backend(provider_name: str, model: str, device: str, compute_type: str) -> str:
@@ -647,7 +775,7 @@ def _print_usage(analysis: SessionAnalysis) -> None:
     if usage.total_duration_seconds is not None:
         parts.append(f"total_duration_seconds={usage.total_duration_seconds:.2f}")
     if parts:
-        print("LLM usage: " + " ".join(parts))
+        print("LLM usage: " + " ".join(parts), flush=True)
 
 
 def _usage_event_values(analysis: SessionAnalysis) -> dict[str, object]:
@@ -670,7 +798,7 @@ def _print_event(name: str, **fields: object) -> None:
     parts = ["EVENT", name]
     for key, value in fields.items():
         parts.append(f"{key}={_event_value(value)}")
-    print(" ".join(parts))
+    print(" ".join(parts), flush=True)
 
 
 def _event_value(value: object) -> str:

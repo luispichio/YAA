@@ -36,6 +36,7 @@ class UserConfig:
     llm_api_key_env: str = "YAA_LLM_API_KEY"
     analysis_interval_seconds: float = 30.0
     analysis_min_new_segments: int = 3
+    transcript_join_gap_seconds: float = 5.0
     silence_mean_threshold_db: float = -50.0
     silence_peak_threshold_db: float = -35.0
     max_silent_chunks: int = 0
@@ -59,6 +60,7 @@ class UserConfig:
             llm_api_key_env=app.llm_api_key_env,
             analysis_interval_seconds=app.llm_interval_seconds,
             analysis_min_new_segments=app.llm_min_new_segments,
+            transcript_join_gap_seconds=app.transcript_join_gap_seconds,
         )
 
     @classmethod

@@ -46,8 +46,10 @@ class OpenAICompatibleProvider:
     ) -> SessionAnalysis:
         prompt = _build_live_analysis_prompt(transcript, target_language, previous_summary)
         response, usage = self._generate(prompt)
-        analysis = _parse_analysis_sections(response)
+        analysis = _parse_analysis_json(response)
         analysis.usage = usage
+        analysis.raw_response = response
+        analysis.source_segment_count = len(transcript)
         return analysis
 
     def _generate(self, prompt: str) -> tuple[str, LLMUsage]:
@@ -128,6 +130,8 @@ def _build_live_analysis_prompt(
 Output language: {target_language}.
 
 Rules:
+- Write every JSON string value in {target_language}. Do not switch to English unless preserving a quoted command, name, or technical term.
+- Return only one valid JSON object. Do not wrap it in Markdown fences. Do not add prose before or after it.
 - Do not invent information.
 - Separate observed facts from inferences.
 - If something is unclear, state the uncertainty briefly.
@@ -136,6 +140,10 @@ Rules:
 - Keep proper names, commands, numbers, and technical terms intact.
 - Write concise notes suitable for Markdown.
 - Treat possible errors as hypotheses, not facts.
+- Audio source labels such as mic or system are capture channels, not speaker names. Do not infer speakers from source labels.
+- The transcript is captured in fixed-time chunks, so sentences may be cut at chunk boundaries.
+- Do not focus on pronunciation, transcription quality, cut phrases, partial words, or chunking artifacts unless they materially change the meaning.
+- Only mention uncertainty when it affects the substantive meaning of the conversation.
 
 Previous live summary:
 {previous_summary_section}
@@ -143,59 +151,121 @@ Previous live summary:
 Transcript:
 {transcript_text}
 
-Return exactly these Markdown sections and no extra preamble:
-## Interpretation
-## Live Summary
-## Key Points
-## Action Items
-## Open Questions
-## Potential Errors
-## Clarifications
-## Private Assistant Feedback
+Return exactly this JSON shape:
+{{
+  "interpretation": "string",
+  "summary": "string",
+  "key_points": ["string"],
+  "action_items": ["string"],
+  "open_questions": ["string"],
+  "potential_errors": ["string"],
+  "clarifications": ["string"],
+  "private_feedback": "string"
+}}
 """
 
 
 def _format_segment(segment: TranscriptSegment) -> str:
-    return f"[{segment.start_seconds:.1f}-{segment.end_seconds:.1f}] {segment.source}: {segment.text}"
+    return f"[{segment.start_seconds:.1f}-{segment.end_seconds:.1f}] {segment.text}"
 
 
-def _parse_analysis_sections(text: str) -> SessionAnalysis:
-    sections = {
-        "Interpretation": "",
-        "Live Summary": "",
-        "Key Points": "",
-        "Action Items": "",
-        "Open Questions": "",
-        "Potential Errors": "",
-        "Clarifications": "",
-        "Private Assistant Feedback": "",
-    }
-    current: str | None = None
-    buffers: dict[str, list[str]] = {key: [] for key in sections}
-    for raw_line in text.splitlines():
-        line = raw_line.strip()
-        if line.startswith("## "):
-            title = line[3:].strip()
-            current = title if title in sections else None
-            continue
-        if current:
-            buffers[current].append(raw_line)
+def _parse_analysis_json(text: str) -> SessionAnalysis:
+    try:
+        data = json.loads(_extract_json_object(text))
+        if not isinstance(data, dict):
+            raise ValueError("analysis JSON must be an object")
+        return SessionAnalysis(
+            interpretation=_string_value(data, "interpretation"),
+            summary=_string_value(data, "summary"),
+            key_points=_list_value(data, "key_points"),
+            action_items=_list_value(data, "action_items"),
+            open_questions=_list_value(data, "open_questions"),
+            potential_errors=_list_value(data, "potential_errors"),
+            clarifications=_list_value(data, "clarifications"),
+            private_feedback=_string_value(data, "private_feedback"),
+            updated_at=datetime.now(),
+        )
+    except Exception as exc:
+        return SessionAnalysis(raw_response=text, parse_error=str(exc), updated_at=datetime.now())
 
-    values = {key: "\n".join(value).strip() for key, value in buffers.items()}
-    if not any(values.values()) and text.strip():
-        values["Live Summary"] = text.strip()
 
-    return SessionAnalysis(
-        interpretation=values["Interpretation"],
-        summary=values["Live Summary"],
-        key_points=values["Key Points"],
-        action_items=values["Action Items"],
-        open_questions=values["Open Questions"],
-        potential_errors=values["Potential Errors"],
-        clarifications=values["Clarifications"],
-        private_feedback=values["Private Assistant Feedback"],
-        updated_at=datetime.now(),
+def merge_analysis(previous: SessionAnalysis, incoming: SessionAnalysis) -> SessionAnalysis:
+    changed = False
+    merged = SessionAnalysis(
+        interpretation=previous.interpretation,
+        summary=previous.summary,
+        key_points=list(previous.key_points),
+        action_items=list(previous.action_items),
+        open_questions=list(previous.open_questions),
+        potential_errors=list(previous.potential_errors),
+        clarifications=list(previous.clarifications),
+        private_feedback=previous.private_feedback,
+        updated_at=previous.updated_at,
+        usage=_merge_usage(previous.usage, incoming.usage),
+        raw_response=incoming.raw_response or previous.raw_response,
+        parse_error=incoming.parse_error,
+        source_segment_count=incoming.source_segment_count or previous.source_segment_count,
     )
+    for field_name in ("interpretation", "summary", "private_feedback"):
+        value = getattr(incoming, field_name).strip()
+        if value:
+            setattr(merged, field_name, value)
+            changed = True
+    for field_name in ("key_points", "action_items", "open_questions", "potential_errors", "clarifications"):
+        value = [item for item in getattr(incoming, field_name) if str(item).strip()]
+        if value:
+            setattr(merged, field_name, value)
+            changed = True
+    if changed:
+        merged.updated_at = incoming.updated_at or datetime.now()
+    return merged
+
+
+def _merge_usage(previous: LLMUsage | None, incoming: LLMUsage | None) -> LLMUsage | None:
+    if previous is None:
+        return incoming
+    if incoming is None:
+        return previous
+    return LLMUsage(
+        prompt_tokens=_sum_optional(previous.prompt_tokens, incoming.prompt_tokens),
+        completion_tokens=_sum_optional(previous.completion_tokens, incoming.completion_tokens),
+        total_tokens=_sum_optional(previous.total_tokens, incoming.total_tokens),
+        total_duration_seconds=_sum_optional(previous.total_duration_seconds, incoming.total_duration_seconds),
+    )
+
+
+def _extract_json_object(text: str) -> str:
+    stripped = text.strip()
+    if stripped.startswith("```"):
+        lines = stripped.splitlines()
+        if lines and lines[0].startswith("```"):
+            lines = lines[1:]
+        if lines and lines[-1].strip() == "```":
+            lines = lines[:-1]
+        stripped = "\n".join(lines).strip()
+    start = stripped.find("{")
+    end = stripped.rfind("}")
+    if start == -1 or end == -1 or end < start:
+        raise ValueError("no JSON object found")
+    return stripped[start : end + 1]
+
+
+def _string_value(data: dict[str, object], key: str) -> str:
+    value = data.get(key, "")
+    if isinstance(value, str):
+        return value.strip()
+    if isinstance(value, list):
+        return "\n".join(str(item).strip() for item in value if str(item).strip())
+    return str(value).strip() if value is not None else ""
+
+
+def _list_value(data: dict[str, object], key: str) -> list[str]:
+    value = data.get(key, [])
+    if isinstance(value, list):
+        return [str(item).strip() for item in value if str(item).strip()]
+    if isinstance(value, str) and value.strip():
+        return [value.strip()]
+    return []
 
 
 def _int_or_none(value: object) -> int | None:
@@ -204,12 +274,10 @@ def _int_or_none(value: object) -> int | None:
     return None
 
 
-def _sum_optional(left: object, right: object) -> int | None:
-    left_int = _int_or_none(left)
-    right_int = _int_or_none(right)
-    if left_int is None and right_int is None:
+def _sum_optional(left: object, right: object) -> object | None:
+    if left is None and right is None:
         return None
-    return (left_int or 0) + (right_int or 0)
+    return (left or 0) + (right or 0)
 
 
 def _duration_seconds(value: object) -> float | None:

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import queue
 import signal
@@ -63,7 +64,9 @@ class YaaTkApp:
         self.output_queue: queue.Queue[str] = queue.Queue()
         self.session_id: str | None = None
         self.session_path: Path | None = None
+        self.session_json_path: Path | None = None
         self.last_markdown = ""
+        self.last_json = ""
         self.last_transcript = ""
         self.last_analysis = ""
         self.available_sources: list[PactlSource] = []
@@ -165,7 +168,9 @@ class YaaTkApp:
 
         self.session_id = datetime.now().strftime("%Y%m%d-%H%M%S")
         self.session_path = self.sessions_dir / f"{self.session_id}.md"
+        self.session_json_path = self.sessions_dir / f"{self.session_id}.json"
         self.last_markdown = ""
+        self.last_json = ""
         self.last_transcript = ""
         self.last_analysis = ""
         for key in self.metrics:
@@ -176,13 +181,15 @@ class YaaTkApp:
         self._replace_text(self.log_text, "")
 
         command = self._listen_command(self.session_id)
+        env = os.environ.copy()
+        env["PYTHONUNBUFFERED"] = "1"
         self.process = subprocess.Popen(
             command,
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
             text=True,
             bufsize=1,
-            env=os.environ.copy(),
+            env=env,
             start_new_session=True,
         )
         threading.Thread(target=self._read_process_output, daemon=True).start()
@@ -222,6 +229,7 @@ class YaaTkApp:
         config = self.user_config
         command = [
             sys.executable,
+            "-u",
             "-m",
             "yaa.cli",
             "listen",
@@ -263,6 +271,8 @@ class YaaTkApp:
             str(config.analysis_interval_seconds),
             "--analysis-min-new-segments",
             str(config.analysis_min_new_segments),
+            "--transcript-join-gap-seconds",
+            str(config.transcript_join_gap_seconds),
         ]
         for source in config.sources:
             if source.enabled and source.label and source.name:
@@ -292,17 +302,29 @@ class YaaTkApp:
         self.root.after(200, self._poll_process_output)
 
     def _poll_session_file(self) -> None:
+        if self.session_json_path and self.session_json_path.exists():
+            json_text = self.session_json_path.read_text(encoding="utf-8")
+            if json_text != self.last_json:
+                self.last_json = json_text
+                try:
+                    session_data = json.loads(json_text)
+                except json.JSONDecodeError:
+                    session_data = None
+                if isinstance(session_data, dict):
+                    transcript = _render_transcript_from_json(session_data)
+                    analysis = _render_analysis_from_json(session_data)
+                    self._update_text(self.transcript_text, transcript, append_preferred=True, previous=self.last_transcript)
+                    self._update_text(self.analysis_text, analysis, previous=self.last_analysis)
+                    usage = _usage_from_session_json(session_data)
+                    if usage:
+                        self.tokens_var.set(_format_tokens_event(usage))
+                    self.last_transcript = transcript
+                    self.last_analysis = analysis
         if self.session_path and self.session_path.exists():
             markdown = self.session_path.read_text(encoding="utf-8")
             if markdown != self.last_markdown:
                 self.last_markdown = markdown
-                transcript = _extract_section(markdown, "Transcript")
-                analysis = _extract_analysis(markdown)
                 self._update_text(self.markdown_text, markdown)
-                self._update_text(self.transcript_text, transcript, append_preferred=True, previous=self.last_transcript)
-                self._update_text(self.analysis_text, analysis, previous=self.last_analysis)
-                self.last_transcript = transcript
-                self.last_analysis = analysis
         self.root.after(1000, self._poll_session_file)
 
     def _update_state_from_log(self, line: str) -> None:
@@ -516,6 +538,7 @@ class SettingsDialog:
         self._add_entry(body, "llm_api_key_env", "LLM API key env")
         self._add_numeric(body, "analysis_interval_seconds", "Analysis interval seconds")
         self._add_numeric(body, "analysis_min_new_segments", "Analysis min new segments")
+        self._add_numeric(body, "transcript_join_gap_seconds", "Transcript join gap seconds")
         self._add_numeric(body, "silence_mean_threshold_db", "Silence mean threshold dB")
         self._add_numeric(body, "silence_peak_threshold_db", "Silence peak threshold dB")
         self._add_numeric(body, "max_silent_chunks", "Max silent chunks")
@@ -596,6 +619,7 @@ class SettingsDialog:
             self.config.llm_api_key_env = self._value("llm_api_key_env")
             self.config.analysis_interval_seconds = self._float_value("analysis_interval_seconds", minimum=0.0)
             self.config.analysis_min_new_segments = self._int_value("analysis_min_new_segments", minimum=1)
+            self.config.transcript_join_gap_seconds = self._float_value("transcript_join_gap_seconds", minimum=0.0)
             self.config.silence_mean_threshold_db = self._float_value("silence_mean_threshold_db")
             self.config.silence_peak_threshold_db = self._float_value("silence_peak_threshold_db")
             self.config.max_silent_chunks = self._int_value("max_silent_chunks", minimum=0)
@@ -668,6 +692,7 @@ def _config_from_args(config: UserConfig, args: argparse.Namespace) -> UserConfi
         config.llm_model = args.ollama_model
     _override(config, "analysis_interval_seconds", args.analysis_interval_seconds)
     _override(config, "analysis_min_new_segments", args.analysis_min_new_segments)
+    _override(config, "transcript_join_gap_seconds", args.transcript_join_gap_seconds)
     _override(config, "silence_mean_threshold_db", args.silence_mean_threshold_db)
     _override(config, "silence_peak_threshold_db", args.silence_peak_threshold_db)
     _override(config, "max_silent_chunks", args.max_silent_chunks)
@@ -714,6 +739,90 @@ def _text_widget(parent: ctk.CTkFrame) -> ctk.CTkTextbox:
     return widget
 
 
+def _render_transcript_from_json(session: dict[str, object]) -> str:
+    transcript = session.get("transcript")
+    if not isinstance(transcript, list) or not transcript:
+        return "_No transcribed segments._"
+    lines = []
+    for item in transcript:
+        if not isinstance(item, dict):
+            continue
+        start = _format_time_json(item.get("start_seconds"))
+        end = _format_time_json(item.get("end_seconds"))
+        source = str(item.get("source", "unknown"))
+        text = str(item.get("text", "")).strip()
+        language = f" lang={item['language']}" if item.get("language") else ""
+        lines.append(f"- `{start}-{end}` **{source}**{language}: {text}")
+    return "\n".join(lines) if lines else "_No transcribed segments._"
+
+
+def _render_analysis_from_json(session: dict[str, object]) -> str:
+    analysis = session.get("analysis")
+    if not isinstance(analysis, dict):
+        return "_No live analysis yet._"
+    sections = [
+        ("Interpretation", analysis.get("interpretation")),
+        ("Summary", analysis.get("summary")),
+        ("Key Points", analysis.get("key_points")),
+        ("Action Items", analysis.get("action_items")),
+        ("Open Questions", analysis.get("open_questions")),
+        ("Potential Errors", analysis.get("potential_errors")),
+        ("Clarifications", analysis.get("clarifications")),
+        ("Private Assistant Feedback", analysis.get("private_feedback")),
+    ]
+    parts = []
+    updated_at = analysis.get("updated_at")
+    if updated_at:
+        parts.append(f"_Last updated: {updated_at}_")
+    for title, value in sections:
+        rendered = _render_analysis_value(value)
+        if rendered:
+            parts.append(f"## {title}\n\n{rendered}")
+    parse_error = analysis.get("parse_error")
+    if parse_error:
+        parts.append(f"## Parse Error\n\n{parse_error}")
+    return "\n\n".join(parts) if parts else "_No live analysis yet._"
+
+
+def _usage_from_session_json(session: dict[str, object]) -> dict[str, str]:
+    analysis = session.get("analysis")
+    if not isinstance(analysis, dict):
+        return {}
+    usage = analysis.get("usage")
+    if not isinstance(usage, dict):
+        return {}
+    event = {"name": "usage"}
+    if usage.get("prompt_tokens") is not None:
+        event["prompt_tokens"] = str(usage["prompt_tokens"])
+    if usage.get("completion_tokens") is not None:
+        event["completion_tokens"] = str(usage["completion_tokens"])
+    if usage.get("total_tokens") is not None:
+        event["total_tokens"] = str(usage["total_tokens"])
+    if usage.get("total_duration_seconds") is not None:
+        event["duration_seconds"] = f"{float(usage['total_duration_seconds']):.2f}"
+    return event
+
+
+def _render_analysis_value(value: object) -> str:
+    if isinstance(value, list):
+        return "\n".join(f"- {item}" for item in value if str(item).strip())
+    if isinstance(value, str):
+        return value.strip()
+    return ""
+
+
+def _format_time_json(value: object) -> str:
+    try:
+        total = max(0, int(float(value)))
+    except (TypeError, ValueError):
+        total = 0
+    minutes, secs = divmod(total, 60)
+    hours, minutes = divmod(minutes, 60)
+    if hours:
+        return f"{hours:02d}:{minutes:02d}:{secs:02d}"
+    return f"{minutes:02d}:{secs:02d}"
+
+
 def _extract_section(markdown: str, title: str) -> str:
     marker = f"## {title}"
     start = markdown.find(marker)
@@ -727,21 +836,13 @@ def _extract_section(markdown: str, title: str) -> str:
 
 
 def _extract_analysis(markdown: str) -> str:
-    sections = [
-        "Translations / Interpretations",
-        "Summaries",
-        "Key Points",
-        "Action Items",
-        "Open Questions",
-        "Potential Errors / Clarifications",
-        "Private Assistant Feedback",
-    ]
-    parts = []
-    for section in sections:
-        value = _extract_section(markdown, section)
-        if value:
-            parts.append(f"## {section}\n\n{value}")
-    return "\n\n".join(parts)
+    start = markdown.find("## Translations / Interpretations")
+    if start == -1:
+        return ""
+    end = markdown.find("\n## Web Context", start)
+    if end == -1:
+        end = len(markdown)
+    return markdown[start:end].strip()
 
 
 def _pending_label(prefix: str, line: str) -> str:

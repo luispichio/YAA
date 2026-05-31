@@ -21,6 +21,7 @@ class AppConfig:
     llm_api_key_env: str = "YAA_LLM_API_KEY"
     llm_interval_seconds: float = 30.0
     llm_min_new_segments: int = 3
+    transcript_join_gap_seconds: float = 5.0
     sessions_dir: Path = Path("sessions")
 
     @classmethod
@@ -40,6 +41,9 @@ class AppConfig:
             llm_api_key_env=os.getenv("YAA_LLM_API_KEY_ENV", cls.llm_api_key_env),
             llm_interval_seconds=float(os.getenv("YAA_LLM_INTERVAL_SECONDS", str(cls.llm_interval_seconds))),
             llm_min_new_segments=int(os.getenv("YAA_LLM_MIN_NEW_SEGMENTS", str(cls.llm_min_new_segments))),
+            transcript_join_gap_seconds=float(
+                os.getenv("YAA_TRANSCRIPT_JOIN_GAP_SECONDS", str(cls.transcript_join_gap_seconds))
+            ),
             sessions_dir=Path(os.getenv("YAA_SESSIONS_DIR", str(cls.sessions_dir))),
         )
 

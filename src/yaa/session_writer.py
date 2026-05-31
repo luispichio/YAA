@@ -12,7 +12,7 @@ class MarkdownSessionWriter:
     def write(self, session: Session) -> Path:
         self.sessions_dir.mkdir(parents=True, exist_ok=True)
         path = self.sessions_dir / f"{session.id}.md"
-        path.write_text(self._render(session), encoding="utf-8")
+        _atomic_write_text(path, self._render(session))
         return path
 
     def _render(self, session: Session) -> str:
@@ -103,7 +103,9 @@ def _format_time(seconds: float) -> str:
 
 
 def _section_text(value: str, fallback: str) -> str:
-    return value.strip() or fallback
+    if isinstance(value, list):
+        return "\n".join(f"- {item}" for item in value if str(item).strip()) or fallback
+    return str(value).strip() or fallback
 
 
 def _analysis_timestamp(session: Session) -> str:
@@ -127,3 +129,9 @@ def _usage_lines(usage: object) -> list[str]:
     if duration is not None:
         lines.append(f"- LLM total duration seconds: {duration:.2f}")
     return lines
+
+
+def _atomic_write_text(path: Path, content: str) -> None:
+    tmp_path = path.with_suffix(path.suffix + ".tmp")
+    tmp_path.write_text(content, encoding="utf-8")
+    tmp_path.replace(path)
